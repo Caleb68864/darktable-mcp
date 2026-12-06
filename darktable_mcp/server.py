@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from . import controls
 from .bridge import (
     Bridge,
     DarktableError,
+    DarktableHung,
     DarktableLuaError,
     DarktableNotRunning,
     DarktableTimeout,
@@ -22,6 +24,7 @@ mcp = FastMCP("darktable")
 bridge = Bridge()
 
 _ERROR_CODES = {
+    DarktableHung: "hung",
     DarktableTimeout: "timeout",
     DarktableNotRunning: "darktable_not_running",
     DarktableLuaError: "lua_error",
@@ -59,7 +62,13 @@ def _guard(call) -> dict[str, Any]:
 @mcp.tool()
 def dt_status() -> dict[str, Any]:
     """Check whether darktable is running and report its version, Lua API, and image count."""
-    return _guard(lambda: bridge.call("status"))
+    result = _guard(lambda: bridge.call("status"))
+    if result.get("ok"):
+        try:
+            result["result"]["view"] = bridge.raw_lua('local dt=require "darktable"; return dt.gui.current_view().id')
+        except Exception:
+            result["result"]["view"] = None
+    return result
 
 
 @mcp.tool()
@@ -354,6 +363,55 @@ def export_image(path: str, format: str = "jpeg", max_size: int = 0) -> dict[str
     size = max_size if max_size > 0 else None
     # Full-res high-quality renders can take minutes; give them room rather than aborting mid-render.
     return _guard(lambda: bridge.call("export_image", path, format.lower(), size, timeout=300))
+
+
+# ---- WP-C: Platform support & resilience ----
+
+@mcp.tool()
+def restart_darktable(confirm: bool = False) -> dict[str, Any]:
+    """Restart the darktable GUI after a hang; requires confirmation because it closes the window."""
+    if not confirm:
+        return {"ok": False, "error": "confirmation_required",
+                "message": "Restarting darktable closes its window. Call with confirm=True to continue."}
+
+    from . import config
+    from . import bridge as bridge_module
+
+    started = time.monotonic()
+    timings: dict[str, float] = {}
+    try:
+        step = time.monotonic()
+        bridge_module._stop_darktable(timeout=10)
+        timings["stop_seconds"] = round(time.monotonic() - step, 3)
+
+        step = time.monotonic()
+        removed = bridge_module._remove_stale_locks()
+        timings["lock_cleanup_seconds"] = round(time.monotonic() - step, 3)
+
+        step = time.monotonic()
+        # A relaunched GUI has no copy of the prior session's Lua helper.
+        bridge._helper_loaded = False
+        bridge_module._launch_darktable()
+        launch_at = time.monotonic()
+        while time.monotonic() - launch_at < 90:
+            status = dt_status()
+            if status.get("ok"):
+                break
+            time.sleep(min(1, max(0, 90 - (time.monotonic() - launch_at))))
+        else:
+            return {"ok": False, "error": "startup_timeout",
+                    "message": "darktable did not answer within 90 seconds after restart.",
+                    "hint": "Check the darktable-mcp.log file in the system temp directory."}
+        timings["startup_seconds"] = round(time.monotonic() - step, 3)
+
+        step = time.monotonic()
+        time.sleep(config.settle_seconds())
+        bridge._helper_loaded = False
+        timings["settle_seconds"] = round(time.monotonic() - step, 3)
+        timings["total_seconds"] = round(time.monotonic() - started, 3)
+        return {"ok": True, "result": {"restarted": True, "removed_locks": removed, "timings": timings}}
+    except Exception as exc:  # noqa: BLE001 - tool boundary returns structured errors
+        return _error_payload(exc)
 
 
 @mcp.tool()

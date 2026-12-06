@@ -10,7 +10,10 @@ from __future__ import annotations
 import ast
 import json
 import os
+import signal
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,14 +42,108 @@ class DarktableTimeout(DarktableError):
     """A call exceeded its timeout (often a slow full-resolution export)."""
 
 
+class DarktableHung(DarktableTimeout):
+    """A DBus call timed out while the darktable process was still alive."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            hint="darktable is running but not responding. If a long full-resolution export is in "
+            "progress, wait or use export_headless instead; otherwise call restart_darktable(confirm=True).",
+        )
+
+
 def _config_dir() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "darktable")
+    """Compatibility alias for the configured darktable directory."""
+    return config.config_dir()
 
 
 def _lock_files() -> list[str]:
-    d = _config_dir()
+    d = config.config_dir()
     return [os.path.join(d, n) for n in ("library.db.lock", "data.db.lock") if os.path.exists(os.path.join(d, n))]
+
+
+def _process_ids() -> list[int]:
+    """Return darktable process IDs using native process listing on each platform."""
+    if os.name == "nt":
+        try:
+            result = subprocess.run(["tasklist", "/FI", "IMAGENAME eq darktable.exe", "/FO", "CSV", "/NH"],
+                                    capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        pids = []
+        for row in result.stdout.splitlines():
+            if "darktable.exe" in row.lower():
+                try:
+                    pids.append(int(row.split('","')[1]))
+                except (IndexError, ValueError):
+                    continue
+        return pids
+    try:
+        result = subprocess.run(["pgrep", "-x", "darktable"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [int(line) for line in result.stdout.splitlines() if line.isdigit()] if result.returncode == 0 else []
+
+
+def _process_running() -> bool:
+    """Whether a darktable GUI process currently exists; kept separate for test mocking."""
+    return bool(_process_ids())
+
+
+def _stop_darktable(timeout: float = 10) -> None:
+    """Terminate darktable, escalating to a force kill after the grace period."""
+    ids = _process_ids()
+    if os.name == "nt":
+        for pid in ids:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T"], capture_output=True, timeout=5)
+    else:
+        for pid in ids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + timeout
+    while _process_running() and time.monotonic() < deadline:
+        time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+    if not _process_running():
+        return
+    if os.name == "nt":
+        for pid in _process_ids():
+            subprocess.run(["taskkill", "/F", "/PID", str(pid), "/T"], capture_output=True, timeout=5)
+    else:
+        for pid in _process_ids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def _remove_stale_locks() -> list[str]:
+    """Delete darktable database lock files after its process has stopped."""
+    removed = []
+    for path in _lock_files():
+        try:
+            os.remove(path)
+            removed.append(path)
+        except FileNotFoundError:
+            pass
+    return removed
+
+
+def _launch_darktable() -> subprocess.Popen:
+    """Launch darktable detached and capture startup output in the system temp directory."""
+    log_path = os.path.join(tempfile.gettempdir(), "darktable-mcp.log")
+    log = open(log_path, "a", encoding="utf-8")
+    kwargs: dict[str, Any] = {"stdout": log, "stderr": subprocess.STDOUT, "close_fds": True}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        return subprocess.Popen([config.darktable_exe()], **kwargs)
+    finally:
+        log.close()
 
 
 def _lua_literal(value: Any) -> str:
@@ -92,7 +189,8 @@ class Bridge:
         except OSError as exc:  # pragma: no cover - unexpected spawn failure
             raise DarktableError(f"failed to run gdbus: {exc}", hint="Check the gdbus path and permissions.") from exc
         except subprocess.TimeoutExpired as exc:
-            # A mid-render abort can crash darktable, so surface this clearly rather than retrying.
+            if _process_running():
+                raise DarktableHung(f"darktable did not respond within {t:g}s.") from exc
             raise DarktableTimeout(
                 f"darktable did not respond within {t:g}s.",
                 hint="If this was a full-resolution export, it can take longer than the default "
@@ -127,6 +225,12 @@ class Bridge:
                 hint="Open the darktable GUI (this bridge drives a live session; darktable-cli "
                 "does not expose it), then try again.",
             )
+        if "timeout was reached" in low or "noreply" in low and "timeout" in low:
+            # gdbus's own DBus timeout — the way real GUI hangs actually surfaced in the field
+            # (darktable alive, main loop frozen), not as a subprocess TimeoutExpired.
+            if _process_running():
+                raise DarktableHung("darktable did not answer the DBus call (gdbus timed out).")
+            raise DarktableTimeout(text, hint="darktable did not answer in time; check it is still open.")
         marker = "org.darktable.Error.LuaError:"
         if marker in text:
             msg = text.split(marker, 1)[1].strip()
@@ -184,12 +288,15 @@ class Bridge:
     def diagnose(self) -> dict[str, Any]:
         """Collect troubleshooting facts without assuming darktable is up."""
         info: dict[str, Any] = {
+            "platform": __import__("sys").platform,
             "gdbus_path": self._gdbus,
             "gdbus_exists": os.path.exists(self._gdbus),
             "bin_dir": config.bin_dir(),
-            "config_dir": _config_dir(),
+            "config_dir": config.config_dir(),
+            "darktable_path": config.darktable_exe(),
             "lock_files": _lock_files(),
             "timeout_seconds": self._timeout,
+            "process_running": _process_running(),
         }
         try:
             self._helper_loaded = False
