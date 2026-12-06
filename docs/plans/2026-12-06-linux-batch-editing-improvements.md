@@ -49,5 +49,18 @@ Files: `darktable_mcp/config.py`, `darktable_mcp/bridge.py`, `darktable_mcp/serv
 ### WP-D — Docs (after A–C merge)
 README: Linux install (`mcp<2`), the exact-control + recipe workflow, headless export, culling, restart; troubleshooting rows for the hang and silent-no-op cases. Update tool count/table.
 
+## Outcome (2026-12-06)
+Built by three Codex (gpt-6-luna, high) agents in worktrees, reviewed and merged by Claude: C → A → B,
+58 unit tests passing. Review fixes: gdbus "Timeout was reached" classified as hung (WP-C);
+`set_control` passed gsub's count as an extra action arg (WP-A); `export_headless` blocked when the GUI
+was down (WP-B). **Live smoke test caught three bugs mocks couldn't:** recipe steps joined with `\n`
+broke the Lua literal after gdbus unescaping (now `;`); `--width/--height` after `--core` made
+darktable-cli print usage (moved before); `adjust` used element `"on"` instead of `"enable","on"`.
+After fixes every new tool worked live (restart 57 s incl. 30 s settle; recipe 4.3 s; headless 24 MP
+capped render ~4–6 s).
+
+Follow-ups: convert more readbacks to real units (shadhi readback 2.575 isn't 0–1); contact-sheet tiles
+are square so landscape proofs get wide white bands; local masks for faces in shadow.
+
 ## Integration
 Each WP in its own worktree/branch off `linux-fixes`; all three touch `server.py` only by **adding** tools at the end of their own section, so merges should be mechanical. Merge order C → A → B, run `pytest -m "not integration"` after each, then WP-D, then a live smoke test on the laptop (open, set_control, apply_recipe, get_preview, export_headless).

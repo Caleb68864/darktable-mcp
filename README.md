@@ -17,7 +17,8 @@ Beyond editing, Claude can browse and organize your library: rate and label phot
 metadata, geotag, apply and save styles, batch a look across a whole selection, and export finished
 files.
 
-Validated against **darktable 5.6.0** (Lua API 9.7.0) on Windows.
+Validated against **darktable 5.6.0** (Lua API 9.7.0) on Windows and **darktable 5.6.2** on Linux
+(a real 75-photo batch — see `docs/plans/2026-12-06-linux-batch-editing-improvements.md`).
 
 ---
 
@@ -96,10 +97,13 @@ For the full architecture and design rationale, see
 
 - **darktable 5.x** with Lua support enabled (`LuaEnabled = true`) and the **GUI running**. This
   bridge drives a live session; `darktable-cli` does not expose it.
-- **Python 3.10+**
-- **Windows.** Paths default to `C:\Program Files\darktable\bin` (the folder containing
-  `gdbus.exe` and `darktable.exe`); override with the `DARKTABLE_BIN_DIR` environment variable if
-  darktable is installed elsewhere.
+- **Python 3.10+**, and `mcp<2` (pinned — mcp 2.x removed `mcp.server.fastmcp`).
+- **Windows:** paths default to `C:\Program Files\darktable\bin` (the folder containing
+  `gdbus.exe` and `darktable.exe`); override with `DARKTABLE_BIN_DIR`.
+- **Linux / macOS:** `gdbus`, `darktable` and `darktable-cli` are found on `PATH`; the config dir is
+  `$XDG_CONFIG_HOME/darktable` (`~/.config/darktable`). No configuration needed for a normal install.
+- **Headless tools** (`export_headless`, `render_proofs`) also need `darktable-cli`; `contact_sheet`
+  uses Pillow (installed as a dependency).
 
 ---
 
@@ -162,6 +166,8 @@ claude mcp add darktable -- "C:\path\to\dark-table-mcp\.venv\Scripts\darktable-m
 |---|---|---|
 | `DARKTABLE_BIN_DIR` | `C:\Program Files\darktable\bin` | darktable's `bin` folder — where `gdbus.exe` (and `darktable.exe`) live. The bundled `gdbus` is preferred so the DBus session bus matches the one darktable registered on. |
 | `DARKTABLE_MCP_TIMEOUT` | `30` | Default per-call timeout, in seconds. Raise it for slow full-resolution exports of large raws. |
+| `DARKTABLE_CONFIG_DIR` | OS default | darktable's config dir (lock files live here). Linux/macOS `~/.config/darktable`, Windows `%LOCALAPPDATA%\darktable`. |
+| `DARKTABLE_MCP_SETTLE` | `30` | Seconds `restart_darktable` waits after darktable answers, before driving it (a just-launched GUI building thumbnails crashes under rapid actions). |
 
 ---
 
@@ -195,7 +201,7 @@ right controls.
 
 ## Tools reference
 
-The server exposes **33 tools**. All editing/organizing tools act on the photo currently open in
+The server exposes **42 tools**. All editing/organizing tools act on the photo currently open in
 the darkroom by default; those noted below accept `all_selected=true` to act on the entire
 lighttable selection instead.
 
@@ -206,7 +212,20 @@ lighttable selection instead.
 | `open_in_darkroom` | `query` | Open the first photo whose filename contains `query` in the darkroom, so edits are visible. |
 | `get_current_image` | — | Report which photo is open in the darkroom (the one edits apply to). |
 | `adjust` | `control`, `direction`, `amount=3` | Nudge one control and watch it change live. `control`: brightness/exposure, warmth/temperature, tint, contrast, saturation, vibrance, shadows, highlights, filmic_contrast, whites, blacks. `direction`: up/down. `amount`: 1 (tiny) – 10 (large). |
-| `reset_current` | — | Discard all edits on the current photo and start over. |
+| `reset_current` | — | Discard all edits on the current photo and start over. (Re-applies darktable's scene-referred defaults, incl. color calibration — not the camera's as-shot look.) |
+| `set_control` | `control`, `value` | Set an **exact** value in real units (e.g. `exposure` 1.2 EV, `shadows` 10). Returns the readback (exposure converted to EV). Prefer this over `adjust` for repeatable edits. |
+| `set_module` | `module`, `enabled` | Turn a module on/off: `denoise`, `color_calibration`, `shadows_highlights`, `color_balance`, `sigmoid`, `filmic`, `exposure`. |
+| `set_white_balance` | `mode` | `as_shot` (the camera's WB) or `camera_reference` (D65). |
+| `apply_recipe` | `recipe`, `reset=true` | Apply a named recipe (`night_lights`, `indoor_gym`) or a list of steps `{"control","value"}` / `{"module","enabled"}` / `{"white_balance"}`. Steps are spaced ~400 ms apart. |
+| `list_recipes` | — | Names of the built-in recipes. |
+
+`adjust` reports `ok: false` if darktable isn't in the darkroom or the slider didn't read back — an
+edit that silently didn't land is an error, not a success.
+
+**Lighting lessons baked into the recipes:** holiday/light displays → color calibration **off**
+(it neutralises coloured lights to white-blue), low shadow lift (~10) and denoise at night. Indoor
+gyms / tungsten / LED → color calibration off **and** white balance `as_shot` (with calibration off,
+darktable otherwise leaves WB at D65 and the frame goes orange).
 
 ### Looks & styles
 
@@ -252,13 +271,26 @@ lighttable selection instead.
 | `get_selection` | — | List the photos currently selected in the lighttable. |
 | `duplicate_image` | — | Create a virtual copy of the current photo with its own independent edits. |
 | `import_images` | `path` | Import a photo file or a whole folder into the library. |
-| `export_image` | `path`, `format="jpeg"`, `max_size=0` | Export the current edited photo to a real file. `format`: jpeg/png/tiff. `max_size`: cap the long edge in pixels (`0` = full resolution). The parent folder must already exist. |
+| `export_image` | `path`, `format="jpeg"`, `max_size=0` | Export the current edited photo to a real file from inside the GUI. `format`: jpeg/png/tiff. `max_size`: cap the long edge in pixels (`0` = full resolution). The parent folder must already exist. Full-res GUI exports crashed darktable 5.6.2 on Linux — prefer `export_headless`. |
+
+### Headless rendering & culling (darktable-cli)
+
+| Tool | Parameters | Description |
+|---|---|---|
+| `export_headless` | `query_or_path`, `out_path`, `max_size=0`, `edit_from=None` | Render with `darktable-cli` from the photo's XMP sidecar (a temp copy — the real sidecar is never touched). Flushes the live edit first if the photo is open in the darkroom; works even when the GUI is closed or hung. `edit_from` renders this raw with **another** frame's edit — ideal for a burst shot in the same light. |
+| `render_proofs` | `folder`, `out_dir`, `size=900` | Fast as-shot proofs of every raw in a folder (parallel, skips existing) for culling. |
+| `contact_sheet` | `paths_or_folder`, `columns=6` | A labelled grid image of proofs/exports so Claude can **see** a whole set and pick the keepers. |
+
+**Batch workflow that works:** `render_proofs` → `contact_sheet` → pick keepers → tune one hero
+frame per scene (`open_in_darkroom`, `apply_recipe`, `set_control`, `get_preview`) →
+`export_headless` it → `export_headless(other, …, edit_from=hero)` for the rest of that scene.
 
 ### Diagnostics
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `dt_status` | — | Check whether darktable is running; report version, Lua API, and image count. |
+| `dt_status` | — | Check whether darktable is running; report version, Lua API, image count, and current view. |
+| `restart_darktable` | `confirm=false` | Recover a hung/crashed GUI: stop darktable, clear stale lock files, relaunch, wait until it answers plus a settle delay, re-inject the Lua helper. Refuses unless `confirm=true` (it closes the darktable window). |
 | `diagnose` | — | Troubleshoot the connection: gdbus path, whether darktable is running, version, config directory, and any stale lock files. Call this first when other tools fail. |
 | `darktable_guide` | — | Return the intent→control guide Claude uses to translate plain-language requests. (Also exposed as the `darktable://guide` MCP resource.) |
 
@@ -317,17 +349,19 @@ directory, the current timeout, and any stale lock files, all without assuming d
 | *"darktable is not running"* | The GUI isn't open. This bridge drives a live session; `darktable-cli` does not expose it. Open the darktable GUI and try again. |
 | *"lost connection to darktable"* after it was working | darktable crashed or was closed. Reopen it. If a crash left stale `library.db.lock` / `data.db.lock` files in the config dir (`%LOCALAPPDATA%\darktable`), they'll block the next launch — delete them. `diagnose` lists their exact paths. |
 | *"gdbus not found"* | The bridge couldn't find `gdbus.exe`. Set `DARKTABLE_BIN_DIR` to your darktable `bin` folder (the one with `gdbus.exe` and `darktable.exe`). |
+| *"hung"* — darktable is running but not responding | The GUI's main loop froze (seen every few images when driving it fast on Linux). Call `restart_darktable(confirm=true)`. To avoid it: don't drive darktable right after launch, keep actions spaced, and render the rest of a scene headlessly with `export_headless(..., edit_from=...)`. |
+| Edit "succeeded" but nothing changed | Older builds reported `ok` with `value: null` when darktable wasn't in the darkroom. Now `adjust` fails loudly; if a custom action path is wrong, darktable only logs `… not valid …` to its stderr — check that log. |
 | Timeout, especially on a full-resolution export | Large raws render slowly. `export_image` gets a generous 300s budget, but you can raise the general timeout via `DARKTABLE_MCP_TIMEOUT` (seconds) or export at a capped `max_size` (e.g. 2560). A mid-render abort can crash darktable, so the bridge reports the timeout rather than retrying. |
 
 ---
 
 ## Limitations / not yet supported
 
-- **Relative nudges, not absolute values.** darktable's sliders read back in mixed units (some
-  normalized, some native), so Claude adjusts controls up/down rather than setting exact numbers.
-  This suits the conversational, watch-it-change loop.
-- **A live GUI session is required.** This is not a headless renderer; it drives the running
-  darktable GUI. (Headless export via `darktable-cli` is a possible later addition.)
+- **Readback units.** `set_control` sets real units, but darktable reads sliders back normalised;
+  only exposure is converted back to EV so far (other controls return the raw readback).
+- **Editing needs the live GUI.** Exports and proofs can run headless (`darktable-cli`), but making
+  an edit still drives the running darktable GUI, which can hang under load — see `restart_darktable`.
+- **No local masks.** Faces in shadow (e.g. under an umbrella) can't be lifted selectively yet.
 - **Crop / rotate are deferred.** The geometry modules are reachable via the action system but
   produced no change in the exported render — they appear to need the interactive crop commit the
   action bridge doesn't trigger. Left out rather than shipped as no-ops.
@@ -346,13 +380,15 @@ directory, the current timeout, and any stale lock files, all without assuming d
 dark-table-mcp/
 ├── darktable_mcp/
 │   ├── server.py         # the MCP tools (FastMCP) — the source of truth for the tool list
-│   ├── bridge.py         # DBus Remote.Lua transport via gdbus; error types; diagnose()
-│   ├── controls.py       # control registry, semantic looks, starter styles, the intent guide
-│   ├── config.py         # binary/gdbus location, DBus constants, timeout
+│   ├── bridge.py         # DBus Remote.Lua transport via gdbus; error types (incl. hung); process control; diagnose()
+│   ├── controls.py       # control/module registries, recipes, semantic looks, starter styles, the intent guide
+│   ├── config.py         # OS-aware binary/gdbus/config-dir location, DBus constants, timeouts
+│   ├── headless.py       # darktable-cli rendering, proofs, Pillow contact sheets
 │   ├── extra_styles.py   # 15 additional starter-style recipes (merged into the pack)
 │   └── lua/
 │       └── dtmcp.lua     # companion Lua helper, auto-injected into the live session
-├── docs/plans/2026-07-05-darktable-mcp-design.md
+├── docs/plans/           # 2026-07-05 design; 2026-12-06 Linux batch-editing improvements
+├── tools/linux/          # field scripts + JSON recipes from the first Linux batch
 ├── tests/
 └── pyproject.toml        # deps, entry point (darktable-mcp), Python 3.10+
 ```
