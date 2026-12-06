@@ -1,0 +1,171 @@
+"""Headless darktable-cli rendering and proof contact sheets."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Iterable
+
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+
+DEFAULT_EXTS = (".cr3", ".cr2", ".nef", ".arw", ".raf", ".dng", ".orf", ".rw2")
+
+
+class RenderError(RuntimeError):
+    """A darktable-cli render failed; includes the command's final output lines."""
+
+    def __init__(self, message: str, output: str = "") -> None:
+        super().__init__(message)
+        self.output = output
+
+
+def find_cli() -> str:
+    """Find darktable-cli, preferring the configured darktable binary directory."""
+    name = "darktable-cli.exe" if os.name == "nt" else "darktable-cli"
+    bin_dir = os.environ.get("DARKTABLE_BIN_DIR")
+    if bin_dir:
+        candidate = Path(bin_dir) / name
+        if candidate.is_file():
+            return str(candidate)
+        # Accept either executable spelling in a configured directory.
+        other = Path(bin_dir) / ("darktable-cli" if name.endswith(".exe") else "darktable-cli.exe")
+        if other.is_file():
+            return str(other)
+    found = shutil.which(name) or shutil.which("darktable-cli") or shutil.which("darktable-cli.exe")
+    if found:
+        return found
+    raise FileNotFoundError(
+        "darktable-cli was not found. Set DARKTABLE_BIN_DIR to darktable's bin directory "
+        "or add darktable-cli to PATH."
+    )
+
+
+def render(
+    raw: str | os.PathLike[str],
+    out: str | os.PathLike[str],
+    xmp: str | os.PathLike[str] | None = None,
+    max_size: int = 0,
+    quality: int = 95,
+    timeout: float = 600,
+    overwrite: bool = False,
+    apply_xmp: bool = True,
+) -> dict[str, str | float]:
+    """Render a raw with darktable-cli, optionally applying a copied XMP sidecar."""
+    raw_path, out_path = Path(raw), Path(out)
+    if out_path.exists() and not overwrite:
+        raise FileExistsError(f"output already exists: {out_path}")
+    if max_size < 0:
+        raise ValueError("max_size must be zero or greater")
+    quality = max(1, min(int(quality), 100))
+    selected_xmp = Path(xmp) if xmp is not None else Path(str(raw_path) + ".xmp")
+    if not apply_xmp or (xmp is None and not selected_xmp.is_file()):
+        selected_xmp = None
+    cli = find_cli()
+    started = time.monotonic()
+    temp_dir = tempfile.mkdtemp(prefix="dtmcp_render_")
+    try:
+        cmd = [cli, str(raw_path)]
+        if selected_xmp is not None:
+            copied_xmp = Path(temp_dir) / "edit.xmp"
+            shutil.copy2(selected_xmp, copied_xmp)
+            cmd.append(str(copied_xmp))
+        cmd.extend([
+            str(out_path), "--hq", "true", "--apply-custom-presets", "false",
+            "--core", "--configdir", temp_dir, "--library", ":memory:",
+            "--conf", f"plugins/imageio/format/jpeg/quality={quality}",
+        ])
+        if max_size > 0:
+            cmd.extend(["--width", str(max_size), "--height", str(max_size)])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        output = "\n".join((proc.stdout or "", proc.stderr or "")).strip()
+        if proc.returncode != 0:
+            lines = output.splitlines()[-8:]
+            raise RenderError(f"darktable-cli exited with status {proc.returncode}", "\n".join(lines))
+        return {"out": str(out_path), "seconds": time.monotonic() - started}
+    except subprocess.TimeoutExpired as exc:
+        output = "\n".join(str(getattr(exc, key, "") or "") for key in ("stdout", "stderr"))
+        raise RenderError(f"darktable-cli timed out after {timeout:g}s", "\n".join(output.splitlines()[-8:])) from exc
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def render_proofs(
+    folder: str | os.PathLike[str],
+    out_dir: str | os.PathLike[str],
+    size: int = 900,
+    jobs: int = 6,
+    exts: Iterable[str] = DEFAULT_EXTS,
+) -> dict[str, object]:
+    """Render as-shot JPEG proofs for raw files in one folder, skipping existing proofs."""
+    source, destination = Path(folder), Path(out_dir)
+    if not source.is_dir():
+        raise NotADirectoryError(f"source folder does not exist: {source}")
+    destination.mkdir(parents=True, exist_ok=True)
+    allowed = {e.lower() if e.startswith(".") else "." + e.lower() for e in exts}
+    files = sorted(p for p in source.iterdir() if p.is_file() and p.suffix.lower() in allowed)
+    skipped = [p for p in files if (destination / f"{p.stem}.jpg").exists()]
+    pending = [p for p in files if p not in skipped]
+    failures: list[dict[str, str]] = []
+
+    def one(raw: Path) -> None:
+        render(raw, destination / f"{raw.stem}.jpg", max_size=size, apply_xmp=False)
+
+    with ThreadPoolExecutor(max_workers=max(1, int(jobs))) as pool:
+        futures = {pool.submit(one, p): p for p in pending}
+        for future in as_completed(futures):
+            raw = futures[future]
+            try:
+                future.result()
+            except Exception as exc:  # report per-file errors and continue the batch
+                failures.append({"raw": str(raw), "error": str(exc)})
+    return {
+        "total": len(files), "rendered": len(pending) - len(failures),
+        "skipped": len(skipped), "failed": len(failures), "failures": failures,
+    }
+
+
+def contact_sheet(
+    images: Iterable[str | os.PathLike[str]],
+    out: str | os.PathLike[str] | None = None,
+    columns: int = 6,
+    max_size: int = 2400,
+    label: bool = True,
+) -> bytes:
+    """Build a labeled JPEG grid, keeping input order and honoring EXIF orientation."""
+    paths = [Path(p) for p in images]
+    if not paths:
+        raise ValueError("at least one image is required")
+    columns = min(len(paths), max(1, int(columns)))
+    max_size = max(1, int(max_size))
+    tile = max(1, min(320, max_size // columns))
+    label_h = 24 if label else 0
+    rows = (len(paths) + columns - 1) // columns
+    sheet = Image.new("RGB", (columns * tile, rows * (tile + label_h)), "white")
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default()
+    for index, path in enumerate(paths):
+        with Image.open(path) as opened:
+            image = ImageOps.exif_transpose(opened).convert("RGB")
+            image.thumbnail((tile, tile), Image.Resampling.LANCZOS)
+        col, row = index % columns, index // columns
+        x, y = col * tile, row * (tile + label_h)
+        sheet.paste(image, (x + (tile - image.width) // 2, y + (tile - image.height) // 2))
+        if label:
+            draw.text((x + 4, y + tile + 4), path.stem, fill="black", font=font)
+    # Scale the full canvas down if labels/rows exceed the requested longest edge.
+    if max(sheet.size) > max_size:
+        sheet.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    import io
+
+    buffer = io.BytesIO()
+    sheet.save(buffer, format="JPEG", quality=90)
+    data = buffer.getvalue()
+    if out is not None:
+        Path(out).write_bytes(data)
+    return data

@@ -8,6 +8,7 @@ license = { text = "MIT" }
 authors = [{ name = "Caleb Bennett" }]
 dependencies = [
     "mcp>=1.2.0,<2",  # mcp 2.x renamed FastMCP; mcp.server.fastmcp no longer exists
+    "Pillow>=10.0",
 ]
 
 [project.optional-dependencies]
