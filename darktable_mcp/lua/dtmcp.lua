@@ -84,6 +84,8 @@ local CONTROLS = {
   contrast        = "iop/colorbalancergb/contrast",
   saturation      = "iop/colorbalancergb/global saturation",
   vibrance        = "iop/velvia/strength",
+  global_vibrance = "iop/colorbalancergb/global vibrance",
+  sigmoid_contrast = "iop/sigmoid/contrast",
   shadows         = "iop/shadhi/shadows",
   highlights      = "iop/shadhi/highlights",
   filmic_contrast = "iop/filmicrgb/contrast",
@@ -181,6 +183,9 @@ end
 function dtmcp.adjust(control, direction, amount)
   local path = CONTROLS[control and control:lower() or ""]
   if not path then return encode({ error = "unknown control: " .. tostring(control) }) end
+  if dt.gui.current_view() ~= dt.gui.views.darkroom then
+    return encode({ error = "current view is not the darkroom", where = "adjust" })
+  end
   local effect = (direction == "down") and "down" or "up"
   amount = tonumber(amount) or 3
   dtmcp._wait_ready()                               -- don't race a pending render
@@ -188,7 +193,99 @@ function dtmcp.adjust(control, direction, amount)
   dt.gui.action(module, 0, "on", 1)                 -- ensure module enabled
   dt.gui.action(path, 0, "value", effect, amount)   -- the live nudge
   local value = dt.gui.action(path, 0, "value", "", 0)
+  if type(value) ~= "number" or value ~= value then
+    return encode({ error = "control readback was nil or invalid after adjustment", where = "adjust" })
+  end
   return encode({ control = control, direction = effect, amount = amount, value = value })
+end
+
+local MODULES = {
+  denoise = "denoiseprofile", color_calibration = "channelmixerrgb",
+  shadows_highlights = "shadhi", color_balance = "colorbalancergb",
+  sigmoid = "sigmoid", filmic = "filmicrgb", exposure = "exposure",
+}
+local WHITE_BALANCE = { as_shot = "as shot", camera_reference = "camera reference" }
+
+local function ensure_darkroom()
+  if dt.gui.current_view() ~= dt.gui.views.darkroom then
+    return "current view is not the darkroom"
+  end
+  return nil
+end
+
+local function set_control_value(control, value)
+  local path = CONTROLS[control]
+  if not path then return { ok = false, path = nil, error = "unknown control: " .. tostring(control) } end
+  -- gsub returns (string, count): bind to a local so the count isn't passed as an extra arg.
+  local module = path:gsub("/[^/]*$", "")
+  dt.gui.action(module, 0, "enable", "on", 1)  -- form validated live on 5.6.2
+  dt.gui.action(path, 0, "value", "set", value)
+  local readback = dt.gui.action(path, 0, "value", "", 0)
+  if type(readback) ~= "number" or readback ~= readback then
+    return { ok = false, path = path, readback = nil, error = "control readback was nil or invalid" }
+  end
+  return { ok = true, path = path, readback = readback }
+end
+
+function dtmcp.set_control(control, value)
+  local err = ensure_darkroom()
+  if err then return encode({ error = err }) end
+  dtmcp._wait_ready()
+  local result = set_control_value(control and control:lower() or "", tonumber(value))
+  if not result.ok then return encode({ error = result.error, where = "set_control" }) end
+  return encode(result)
+end
+
+function dtmcp.set_module(module, enabled)
+  local err = ensure_darkroom()
+  if err then return encode({ error = err }) end
+  local id = MODULES[module]
+  if not id then return encode({ error = "unknown module: " .. tostring(module) }) end
+  dt.gui.action("iop/" .. id, 0, "enable", enabled and "on" or "off", 1)
+  return encode({ module = module, path = "iop/" .. id, enabled = enabled })
+end
+
+function dtmcp.set_white_balance(mode)
+  local err = ensure_darkroom()
+  if err then return encode({ error = err }) end
+  local preset = WHITE_BALANCE[mode]
+  if not preset then return encode({ error = "unknown white balance mode: " .. tostring(mode) }) end
+  local path = "iop/temperature/settings/" .. preset
+  dt.gui.action(path, 0, "", "on", 1)
+  return encode({ mode = mode, path = path, ok = true })
+end
+
+-- `steps` is a newline-delimited, validated wire format: kind|name|value.
+function dtmcp.apply_recipe(steps, reset)
+  local err = ensure_darkroom()
+  if err then return encode({ error = err }) end
+  if reset then
+    local img = current_image()
+    if not img then return encode({ error = "no image open in the darkroom" }) end
+    img:reset()
+    dtmcp._wait_ready()
+  end
+  local results = {}
+  for line in (steps .. "\n"):gmatch("(.-)\n") do
+    local kind, name, val = line:match("^([^|]+)|([^|]+)|([^|]*)$")
+    local result
+    if kind == "control" then
+      result = set_control_value(name, tonumber(val))
+    elseif kind == "module" then
+      local id = MODULES[name]
+      local enabled = val == "true"
+      dt.gui.action("iop/" .. id, 0, "enable", enabled and "on" or "off", 1)
+      result = { ok = true, path = "iop/" .. id, readback = enabled }
+    elseif kind == "white_balance" then
+      local path = "iop/temperature/settings/" .. WHITE_BALANCE[name]
+      dt.gui.action(path, 0, "", "on", 1)
+      result = { ok = true, path = path, readback = name }
+    end
+    results[#results + 1] = result
+    dt.control.sleep(400)
+  end
+  dtmcp._wait_ready()
+  return encode({ steps = results })
 end
 
 function dtmcp.list_styles()
