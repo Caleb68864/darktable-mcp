@@ -356,6 +356,104 @@ def export_image(path: str, format: str = "jpeg", max_size: int = 0) -> dict[str
     return _guard(lambda: bridge.call("export_image", path, format.lower(), size, timeout=300))
 
 
+# ---- WP-B: Headless rendering & culling ----
+
+def _headless_resolve(query_or_path: str) -> dict[str, str] | dict[str, Any]:
+    direct = Path(query_or_path).expanduser()
+    if direct.is_file():
+        return {"filename": str(direct.resolve()), "path": str(direct.resolve().parent)}
+    result = bridge.call("list_images", query_or_path, 1)
+    images = result.get("images", []) if isinstance(result, dict) else []
+    if images:
+        return images[0]
+    return {"ok": False, "error": "not_found", "message": f"No library image matches '{query_or_path}'."}
+
+
+def _headless_image_path(image: dict[str, Any]) -> Path:
+    filename = Path(str(image.get("filename") or "")).expanduser()
+    if filename.is_file() or filename.is_absolute():
+        return filename
+    directory = Path(str(image.get("path") or "")).expanduser()
+    return directory / filename
+
+
+@mcp.tool()
+def export_headless(query_or_path: str, out_path: str, max_size: int = 0,
+                    edit_from: str | None = None) -> dict[str, Any]:
+    """Render a library photo with darktable-cli; use edit_from to reuse another frame's XMP."""
+    output = Path(out_path).expanduser()
+    if output.parent != Path(".") and not output.parent.is_dir():
+        return {"ok": False, "error": "bad_path", "message": f"output folder does not exist: {output.parent}",
+                "hint": "Create the folder first, or choose an existing one."}
+    try:
+        raw = _headless_resolve(query_or_path)
+        if raw.get("ok") is False:
+            return raw
+        raw_path = _headless_image_path(raw)
+        # Best effort: if this photo is open in a live darkroom, flush its edit to the XMP first.
+        # Headless rendering must still work when the GUI is closed or hung, so a bridge
+        # failure here only means "nothing live to flush".
+        try:
+            current_result = bridge.call("get_current_image")
+        except DarktableError:
+            current_result = None
+        current = current_result.get("image", {}) if isinstance(current_result, dict) else {}
+        current_path = _headless_image_path(current) if current else None
+        if current_path and current_path.resolve() == raw_path.resolve():
+            flushed = bridge.call("flush_history")
+            if isinstance(flushed, dict) and flushed.get("error"):
+                return {"ok": False, "error": "darktable_error", "message": flushed["error"]}
+        xmp = None
+        if edit_from:
+            edit_image = _headless_resolve(edit_from)
+            if edit_image.get("ok") is False:
+                return edit_image
+            xmp = str(_headless_image_path(edit_image)) + ".xmp"
+            if not Path(xmp).is_file():
+                return {"ok": False, "error": "bad_path", "message": f"XMP sidecar does not exist: {xmp}"}
+        from . import headless
+        rendered = headless.render(raw_path, output, xmp=xmp, max_size=max_size)
+        return {"ok": True, "result": rendered}
+    except Exception as exc:  # noqa: BLE001 - MCP tools return structured failures
+        return {"ok": False, "error": "render_error", "message": str(exc),
+                "hint": getattr(exc, "output", "")}
+
+
+@mcp.tool()
+def render_proofs(folder: str, out_dir: str, size: int = 900) -> dict[str, Any]:
+    """Create small as-shot JPEG proofs for raw photos in a folder, skipping existing proofs."""
+    try:
+        from . import headless
+        return {"ok": True, "result": headless.render_proofs(folder, out_dir, size=size)}
+    except Exception as exc:  # noqa: BLE001 - MCP tools return structured failures
+        return {"ok": False, "error": "render_error", "message": str(exc)}
+
+
+@mcp.tool()
+def contact_sheet(paths_or_folder: str | list[str], columns: int = 6) -> Image:
+    """Create a labeled contact sheet from image paths or a folder so you can cull the set."""
+    from . import headless
+    try:
+        if isinstance(paths_or_folder, str):
+            folder = Path(paths_or_folder).expanduser()
+            if not folder.is_dir():
+                raise ValueError(f"folder does not exist: {folder}")
+            supported = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
+            paths = sorted(str(p) for p in folder.iterdir() if p.is_file() and p.suffix.lower() in supported)
+        else:
+            paths = paths_or_folder
+        data = headless.contact_sheet(paths, columns=columns)
+        return Image(data=data, format="jpeg")
+    except Exception as exc:  # noqa: BLE001 - Image tools must return an image payload
+        from PIL import Image as PILImage, ImageDraw
+        import io
+        canvas = PILImage.new("RGB", (720, 120), "white")
+        ImageDraw.Draw(canvas).text((12, 12), f"Contact sheet error: {exc}", fill="black")
+        buffer = io.BytesIO()
+        canvas.save(buffer, format="JPEG")
+        return Image(data=buffer.getvalue(), format="jpeg")
+
+
 @mcp.tool()
 def diagnose() -> dict[str, Any]:
     """Troubleshoot the darktable connection: gdbus path, whether darktable is running, version,

@@ -464,4 +464,12 @@ function dtmcp.import_images(path)
   return encode({ imported = n, path = path })
 end
 
+function dtmcp.flush_history()
+  local img = current_image()
+  if not img then return encode({ error = "no image open in the darkroom" }) end
+  return dtmcp._with_flushed_history(img, function()
+    return encode({ flushed = img.filename })
+  end)
+end
+
 return "dtmcp loaded"
