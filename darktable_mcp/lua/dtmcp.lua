@@ -151,8 +151,16 @@ function dtmcp.open_in_darkroom(query)
     local img = dt.database[i]
     if img.filename:lower():find(query, 1, true) then
       local darkroom = dt.gui.views.darkroom
-      darkroom.display_image(img)
-      dt.gui.current_view(darkroom)  -- explicit setter: reliably switches view (display_image alone isn't)
+      -- Select first: on Linux (5.6.2) leaving lighttable for darkroom is silently refused
+      -- unless an image is selected/acted-on, so the view stays "lighttable".
+      dt.gui.selection({ img })
+      if dt.gui.current_view() == darkroom then
+        darkroom.display_image(img)
+      else
+        dt.gui.current_view(darkroom)  -- explicit setter: reliably switches view (display_image alone isn't)
+        dtmcp._wait_ready()
+        darkroom.display_image(img)
+      end
       dtmcp._current = img
       -- The view switch + image load is asynchronous; wait until darkroom is active AND the
       -- pixelpipe is ready (a module slider reads a real number, not nan) before returning, so
@@ -268,9 +276,37 @@ function dtmcp.reset_current()
 end
 
 -- Export the current edit to a JPEG at `path` (forward-slash path). `max_size` caps the long edge.
+-- Live darkroom edits are not written to the library history (which exports render from)
+-- until the darkroom is left; autosave did not flush them on Linux 5.6.2. Step out to the
+-- lighttable (writes history), let `fn` run, then step back into the darkroom on `img`.
+function dtmcp._with_flushed_history(img, fn)
+  local darkroom = dt.gui.views.darkroom
+  if dt.gui.current_view() ~= darkroom then return fn() end
+  dt.gui.current_view(dt.gui.views.lighttable)
+  for _ = 1, 60 do
+    if dt.gui.current_view() ~= darkroom then break end
+    dt.control.sleep(50)
+  end
+  dt.control.sleep(150)
+  local ok, res = pcall(fn)
+  dt.gui.selection({ img })
+  dt.gui.current_view(darkroom)
+  dtmcp._wait_ready()
+  darkroom.display_image(img)
+  dtmcp._wait_ready()
+  if not ok then error(res) end
+  return res
+end
+
 function dtmcp.export_preview(path, max_size)
   local img = current_image()
   if not img then return encode({ error = "no image open in the darkroom" }) end
+  return dtmcp._with_flushed_history(img, function()
+    return dtmcp._export_preview(img, path, max_size)
+  end)
+end
+
+function dtmcp._export_preview(img, path, max_size)
   max_size = tonumber(max_size) or 1024
   local fmt = dt.new_format("jpeg")
   fmt.quality = 88
@@ -293,8 +329,10 @@ function dtmcp.export_image(path, ext, max_size)
     fmt.max_width = tonumber(max_size)
     fmt.max_height = tonumber(max_size)
   end
-  fmt:write_image(img, path, true)
-  return encode({ exported = path, image = img.filename })
+  return dtmcp._with_flushed_history(img, function()
+    fmt:write_image(img, path, true)
+    return encode({ exported = path, image = img.filename })
+  end)
 end
 
 -- ---- organizing: ratings, labels, tags, metadata --------------------------

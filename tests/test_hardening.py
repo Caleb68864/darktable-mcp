@@ -104,8 +104,10 @@ def test_export_image_rejects_bad_format():
     assert out["ok"] is False and out["error"] == "bad_format"
 
 
-def test_export_image_rejects_missing_folder():
-    out = server.export_image(r"Z:\definitely\missing\folder\pic.jpg", "jpeg")
+def test_export_image_rejects_missing_folder(tmp_path):
+    # Built from tmp_path so the parent is a real, missing folder on every OS
+    # (a hard-coded "Z:\\..." path has no dirname on Linux and slipped past the check).
+    out = server.export_image(str(tmp_path / "definitely" / "missing" / "pic.jpg"), "jpeg")
     assert out["ok"] is False and out["error"] == "bad_path"
 
 
