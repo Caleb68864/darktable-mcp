@@ -513,7 +513,9 @@ def apply_recipe(recipe: str | list, reset: bool = True) -> dict[str, Any]:
         encoded.append("|".join(parsed))
     if not isinstance(reset, bool):
         return {"ok": False, "error": "bad_reset", "message": "reset must be a boolean"}
-    return _guard(lambda: bridge.call("apply_recipe", "\n".join(encoded), reset))
+    # ";"-separated, not newline: gdbus turns a "\n" escape into a raw newline, which breaks
+    # the Lua string literal (seen live on 5.6.2). Step names/values never contain ";".
+    return _guard(lambda: bridge.call("apply_recipe", ";".join(encoded), reset))
 
 
 @mcp.tool()

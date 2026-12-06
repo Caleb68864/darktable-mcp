@@ -190,7 +190,7 @@ function dtmcp.adjust(control, direction, amount)
   amount = tonumber(amount) or 3
   dtmcp._wait_ready()                               -- don't race a pending render
   local module = path:gsub("/[^/]*$", "")
-  dt.gui.action(module, 0, "on", 1)                 -- ensure module enabled
+  dt.gui.action(module, 0, "enable", "on", 1)       -- ensure module enabled (element "on" is rejected)
   dt.gui.action(path, 0, "value", effect, amount)   -- the live nudge
   local value = dt.gui.action(path, 0, "value", "", 0)
   if type(value) ~= "number" or value ~= value then
@@ -266,7 +266,7 @@ function dtmcp.apply_recipe(steps, reset)
     dtmcp._wait_ready()
   end
   local results = {}
-  for line in (steps .. "\n"):gmatch("(.-)\n") do
+  for line in (steps .. ";"):gmatch("(.-);") do
     local kind, name, val = line:match("^([^|]+)|([^|]+)|([^|]*)$")
     local result
     if kind == "control" then

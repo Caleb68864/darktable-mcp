@@ -75,13 +75,15 @@ def render(
             copied_xmp = Path(temp_dir) / "edit.xmp"
             shutil.copy2(selected_xmp, copied_xmp)
             cmd.append(str(copied_xmp))
+        cmd.extend([str(out_path), "--hq", "true", "--apply-custom-presets", "false"])
+        # darktable-cli's own options (incl. --width/--height) must precede --core; everything
+        # after --core goes to the darktable core, which rejects them and prints usage.
+        if max_size > 0:
+            cmd.extend(["--width", str(max_size), "--height", str(max_size)])
         cmd.extend([
-            str(out_path), "--hq", "true", "--apply-custom-presets", "false",
             "--core", "--configdir", temp_dir, "--library", ":memory:",
             "--conf", f"plugins/imageio/format/jpeg/quality={quality}",
         ])
-        if max_size > 0:
-            cmd.extend(["--width", str(max_size), "--height", str(max_size)])
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         output = "\n".join((proc.stdout or "", proc.stderr or "")).strip()
         if proc.returncode != 0:

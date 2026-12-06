@@ -41,6 +41,8 @@ def test_render_argv_copies_xmp_caps_and_cleans_temp(monkeypatch, tmp_path):
     assert ":memory:" in cmd and "--hq" in cmd and "true" in cmd
     assert "--apply-custom-presets" in cmd and "false" in cmd
     assert "--width" in cmd and cmd[cmd.index("--height") + 1] == "1280"
+    # darktable-cli rejects its own options after --core (prints usage, exit 1).
+    assert cmd.index("--width") < cmd.index("--core") and cmd.index("--height") < cmd.index("--core")
     assert "plugins/imageio/format/jpeg/quality=95" in cmd
     assert not Path(cmd[cmd.index("--configdir") + 1]).exists()
     assert result["out"] == str(out)

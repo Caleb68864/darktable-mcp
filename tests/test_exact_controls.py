@@ -52,10 +52,11 @@ def test_apply_named_recipe_serializes_known_steps(monkeypatch):
     assert out["ok"]
     assert calls[0][0] == "apply_recipe"
     assert calls[0][1] == (
-        "module|color_calibration|false\nmodule|denoise|true\n"
-        "control|global_vibrance|15.0\ncontrol|shadows|10.0\n"
-        "control|highlights|-15.0\ncontrol|exposure|1.2"
+        "module|color_calibration|false;module|denoise|true;"
+        "control|global_vibrance|15.0;control|shadows|10.0;"
+        "control|highlights|-15.0;control|exposure|1.2"
     )
+    assert "\n" not in calls[0][1]  # newlines break the Lua literal once gdbus unescapes them
     assert calls[0][2] is False
 
 
