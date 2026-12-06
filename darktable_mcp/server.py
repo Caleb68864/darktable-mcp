@@ -356,6 +356,114 @@ def export_image(path: str, format: str = "jpeg", max_size: int = 0) -> dict[str
     return _guard(lambda: bridge.call("export_image", path, format.lower(), size, timeout=300))
 
 
+# ---- WP-A: Exact controls, recipes, honest results ----
+
+@mcp.tool()
+def set_control(control: str, value: float) -> dict[str, Any]:
+    """Set an exact slider value in real units, then return its readback."""
+    name = control.lower()
+    if name not in controls.CONTROLS:
+        return {"ok": False, "error": "unknown_control",
+                "message": f"'{control}' is not a known control. Valid: {sorted(controls.CONTROLS)}"}
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "bad_value", "message": "value must be a finite number"}
+    if not controls.math.isfinite(number):
+        return {"ok": False, "error": "bad_value", "message": "value must be a finite number"}
+
+    def run() -> dict[str, Any]:
+        result = bridge.call("set_control", name, number)
+        if isinstance(result, dict) and isinstance(result.get("readback"), (int, float)):
+            bounds = controls.CONTROL_RANGES.get(name)
+            if bounds:
+                low, high = bounds
+                result["value"] = low + result["readback"] * (high - low)
+                result["units"] = "EV" if name in {"brightness", "exposure"} else "real"
+            else:
+                result["normalized"] = result.pop("readback")
+        return result
+    return _guard(run)
+
+
+@mcp.tool()
+def set_module(module: str, enabled: bool) -> dict[str, Any]:
+    """Enable or disable a named darktable processing module."""
+    name = module.lower()
+    if name not in controls.MODULES:
+        return {"ok": False, "error": "unknown_module",
+                "message": f"'{module}' is not a known module. Valid: {sorted(controls.MODULES)}"}
+    if not isinstance(enabled, bool):
+        return {"ok": False, "error": "bad_enabled", "message": "enabled must be a boolean"}
+    return _guard(lambda: bridge.call("set_module", name, enabled))
+
+
+@mcp.tool()
+def set_white_balance(mode: str) -> dict[str, Any]:
+    """Choose the camera's as-shot white balance or darktable's camera reference preset."""
+    name = mode.lower()
+    if name not in controls.WHITE_BALANCE_MODES:
+        return {"ok": False, "error": "unknown_white_balance",
+                "message": f"mode must be one of {sorted(controls.WHITE_BALANCE_MODES)}"}
+    return _guard(lambda: bridge.call("set_white_balance", name))
+
+
+def _validate_recipe_step(step: Any) -> tuple[str, str, str] | dict[str, Any]:
+    if not isinstance(step, dict):
+        return {"ok": False, "error": "bad_recipe_step", "message": "each step must be an object"}
+    if set(step) == {"control", "value"}:
+        name = str(step["control"]).lower()
+        if name not in controls.CONTROLS:
+            return {"ok": False, "error": "unknown_control", "message": f"unknown control: {name}"}
+        try:
+            value = float(step["value"])
+        except (TypeError, ValueError):
+            value = float("nan")
+        if not controls.math.isfinite(value):
+            return {"ok": False, "error": "bad_value", "message": "recipe control value must be finite"}
+        return "control", name, repr(value)
+    if set(step) == {"module", "enabled"}:
+        name = str(step["module"]).lower()
+        if name not in controls.MODULES or not isinstance(step["enabled"], bool):
+            return {"ok": False, "error": "bad_recipe_step", "message": "module step needs a known module and boolean enabled"}
+        return "module", name, "true" if step["enabled"] else "false"
+    if "white_balance" in step and len(step) == 1:
+        name = str(step["white_balance"]).lower()
+        if name not in controls.WHITE_BALANCE_MODES:
+            return {"ok": False, "error": "bad_recipe_step", "message": "unknown white balance mode"}
+        return "white_balance", name, ""
+    return {"ok": False, "error": "bad_recipe_step", "message": "step must be a control, module, or white_balance action"}
+
+
+@mcp.tool()
+def apply_recipe(recipe: str | list, reset: bool = True) -> dict[str, Any]:
+    """Apply a named built-in recipe or validated exact steps to the current photo."""
+    if isinstance(recipe, str):
+        steps = controls.RECIPES.get(recipe.lower())
+        if steps is None:
+            return {"ok": False, "error": "unknown_recipe",
+                    "message": f"'{recipe}' is not a known recipe. Valid: {sorted(controls.RECIPES)}"}
+    elif isinstance(recipe, list):
+        steps = recipe
+    else:
+        return {"ok": False, "error": "bad_recipe", "message": "recipe must be a name or a list of steps"}
+    encoded = []
+    for step in steps:
+        parsed = _validate_recipe_step(step)
+        if isinstance(parsed, dict):
+            return parsed
+        encoded.append("|".join(parsed))
+    if not isinstance(reset, bool):
+        return {"ok": False, "error": "bad_reset", "message": "reset must be a boolean"}
+    return _guard(lambda: bridge.call("apply_recipe", "\n".join(encoded), reset))
+
+
+@mcp.tool()
+def list_recipes() -> dict[str, Any]:
+    """List the built-in exact-value recipes available to `apply_recipe`."""
+    return {"ok": True, "result": {"recipes": sorted(controls.RECIPES)}}
+
+
 @mcp.tool()
 def diagnose() -> dict[str, Any]:
     """Troubleshoot the darktable connection: gdbus path, whether darktable is running, version,

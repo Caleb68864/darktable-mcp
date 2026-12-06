@@ -7,6 +7,8 @@ validated live against darktable 5.6.0 (Lua API 9.7.0).
 
 from __future__ import annotations
 
+import math
+
 # Friendly control names Claude can pass to `adjust`. All confirmed drivable via the action system.
 CONTROLS: dict[str, str] = {
     "brightness": "iop/exposure/exposure",
@@ -17,6 +19,8 @@ CONTROLS: dict[str, str] = {
     "contrast": "iop/colorbalancergb/contrast",
     "saturation": "iop/colorbalancergb/global saturation",
     "vibrance": "iop/velvia/strength",
+    "global_vibrance": "iop/colorbalancergb/global vibrance",
+    "sigmoid_contrast": "iop/sigmoid/contrast",
     # tonal controls via the shadows/highlights module
     "shadows": "iop/shadhi/shadows",
     "highlights": "iop/shadhi/highlights",
@@ -24,6 +28,43 @@ CONTROLS: dict[str, str] = {
     "filmic_contrast": "iop/filmicrgb/contrast",
     "whites": "iop/filmicrgb/white relative exposure",
     "blacks": "iop/filmicrgb/black relative exposure",
+}
+
+# Slider ranges used to convert darktable's normalized readback into real units.
+CONTROL_RANGES: dict[str, tuple[float, float]] = {
+    "brightness": (-3.0, 4.0),
+    "exposure": (-3.0, 4.0),
+}
+
+MODULES: dict[str, str] = {
+    "denoise": "denoiseprofile",
+    "color_calibration": "channelmixerrgb",
+    "shadows_highlights": "shadhi",
+    "color_balance": "colorbalancergb",
+    "sigmoid": "sigmoid",
+    "filmic": "filmicrgb",
+    "exposure": "exposure",
+}
+WHITE_BALANCE_MODES = {"as_shot": "as shot", "camera_reference": "camera reference"}
+
+RECIPES: dict[str, list[dict[str, object]]] = {
+    "night_lights": [
+        {"module": "color_calibration", "enabled": False},
+        {"module": "denoise", "enabled": True},
+        {"control": "global_vibrance", "value": 15},
+        {"control": "shadows", "value": 10},
+        {"control": "highlights", "value": -15},
+        {"control": "exposure", "value": 1.2},
+    ],
+    "indoor_gym": [
+        {"module": "color_calibration", "enabled": False},
+        {"white_balance": "as_shot"},
+        {"module": "denoise", "enabled": True},
+        {"control": "global_vibrance", "value": 10},
+        {"control": "shadows", "value": 15},
+        {"control": "highlights", "value": -20},
+        {"control": "exposure", "value": 0.5},
+    ],
 }
 
 # Directions accepted by `adjust`.
@@ -80,15 +121,16 @@ except ImportError:  # optional module
 INTENT_GUIDE = """\
 # darktable live-edit guide (for Claude)
 
-You control a live darktable darkroom. Edits appear on screen as you make them. You cannot set
-absolute values; you *nudge* controls up or down and observe. Loop with the user: nudge, let them
-react, nudge again.
+You control a live darktable darkroom. Edits appear on screen as you make them. Prefer exact values
+with `set_control` or `apply_recipe`; use nudges only for small follow-up changes.
 
 ## Two ways to edit
 - `apply_look(look)` — a one-word semantic move that nudges several controls together. Best first
   step for a vibe: warmer, cooler, brighter, darker, punchy, vivid, muted, faded, moody, golden,
   cinematic, soft.
 - `adjust(control, direction, amount)` — fine-tune a single control after the user reacts.
+- `set_control(control, value)` — set an exact value in the control's real units.
+- `apply_recipe(name_or_steps)` — apply `night_lights`, `indoor_gym`, or explicit exact steps.
 
 ## Single controls (adjust)
 - brightness / exposure — overall lightness. up = brighter.
@@ -130,6 +172,10 @@ pass `all_selected=true` to act on the whole lighttable selection (see `get_sele
 
 ## Workflow tips
 - Call `open_in_darkroom` first so the user sees the photo. Confirm with `get_current_image`.
+- For holiday or light displays, turn color calibration off. At night keep shadow lift near 10 and
+  enable denoise. For indoor gyms, tungsten, or LED lighting, turn color calibration off and set
+  white balance to `as_shot`.
+- After edits, always call `get_preview` to check the result.
 - Start with `apply_look` for the overall vibe, call `get_preview` to check, then `adjust` to taste.
 - Prefer a saved style as a fast starting point: `list_styles` then `apply_style` (styles named
   "MCP - ..." are the starter pack). Fine-tune with nudges afterward.
