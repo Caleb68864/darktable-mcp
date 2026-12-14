@@ -60,6 +60,10 @@ def render(
     raw_path, out_path = Path(raw), Path(out)
     if out_path.exists() and not overwrite:
         raise FileExistsError(f"output already exists: {out_path}")
+    if not raw_path.is_file():
+        raise FileNotFoundError(f"raw file does not exist: {raw_path}")
+    if not out_path.parent.is_dir():
+        raise FileNotFoundError(f"output folder does not exist: {out_path.parent}")
     if max_size < 0:
         raise ValueError("max_size must be zero or greater")
     quality = max(1, min(int(quality), 100))
@@ -114,20 +118,32 @@ def render_proofs(
     skipped = [p for p in files if (destination / f"{p.stem}.jpg").exists()]
     pending = [p for p in files if p not in skipped]
     failures: list[dict[str, str]] = []
+    first_by_output: dict[str, Path] = {}
+    renderable: list[Path] = []
+    for raw in pending:
+        output_name = f"{raw.stem}.jpg"
+        first = first_by_output.get(output_name)
+        if first is None:
+            first_by_output[output_name] = raw
+            renderable.append(raw)
+        else:
+            failures.append({"raw": str(raw), "error": f"output name collides with {first}"})
 
     def one(raw: Path) -> None:
         render(raw, destination / f"{raw.stem}.jpg", max_size=size, apply_xmp=False)
 
-    with ThreadPoolExecutor(max_workers=max(1, int(jobs))) as pool:
-        futures = {pool.submit(one, p): p for p in pending}
+    with ThreadPoolExecutor(max_workers=max(1, min(16, int(jobs)))) as pool:
+        futures = {pool.submit(one, p): p for p in renderable}
+        rendered = 0
         for future in as_completed(futures):
             raw = futures[future]
             try:
                 future.result()
+                rendered += 1
             except Exception as exc:  # report per-file errors and continue the batch
                 failures.append({"raw": str(raw), "error": str(exc)})
     return {
-        "total": len(files), "rendered": len(pending) - len(failures),
+        "total": len(files), "rendered": rendered,
         "skipped": len(skipped), "failed": len(failures), "failures": failures,
     }
 
@@ -151,15 +167,24 @@ def contact_sheet(
     sheet = Image.new("RGB", (columns * tile, rows * (tile + label_h)), "white")
     draw = ImageDraw.Draw(sheet)
     font = ImageFont.load_default()
+    readable = 0
     for index, path in enumerate(paths):
-        with Image.open(path) as opened:
-            image = ImageOps.exif_transpose(opened).convert("RGB")
-            image.thumbnail((tile, tile), Image.Resampling.LANCZOS)
         col, row = index % columns, index // columns
         x, y = col * tile, row * (tile + label_h)
-        sheet.paste(image, (x + (tile - image.width) // 2, y + (tile - image.height) // 2))
-        if label:
-            draw.text((x + 4, y + tile + 4), path.stem, fill="black", font=font)
+        try:
+            with Image.open(path) as opened:
+                image = ImageOps.exif_transpose(opened).convert("RGB")
+                image.thumbnail((tile, tile), Image.Resampling.LANCZOS)
+            sheet.paste(image, (x + (tile - image.width) // 2, y + (tile - image.height) // 2))
+            readable += 1
+            if label:
+                draw.text((x + 4, y + tile + 4), path.stem, fill="black", font=font)
+        except Exception:
+            draw.rectangle((x, y, x + tile - 1, y + tile - 1), fill=(220, 220, 220))
+            draw.text((x + 4, y + tile // 2 - 12), path.stem, fill=(40, 40, 40), font=font)
+            draw.text((x + 4, y + tile // 2 + 2), "unreadable", fill=(40, 40, 40), font=font)
+    if not readable:
+        raise ValueError("no readable images")
     # Scale the full canvas down if labels/rows exceed the requested longest edge.
     if max(sheet.size) > max_size:
         sheet.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 import signal
 import subprocess
@@ -153,9 +154,27 @@ def _lua_literal(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("non-finite floats are not valid Lua literals")
         return repr(value)
-    # json.dumps gives a double-quoted, escaped string that Lua also accepts.
-    return json.dumps(str(value))
+    escaped = []
+    for char in str(value):
+        code = ord(char)
+        if char == "\\":
+            escaped.append("\\\\")
+        elif char == '"':
+            escaped.append('\\"')
+        elif char == "\n":
+            escaped.append("\\n")
+        elif char == "\r":
+            escaped.append("\\r")
+        elif char == "\t":
+            escaped.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            escaped.append(f"\\{code:03d}")
+        else:
+            escaped.append(char)
+    return '"' + "".join(escaped) + '"'
 
 
 class Bridge:
@@ -245,11 +264,10 @@ class Bridge:
         try:
             value = ast.literal_eval(out)
         except (ValueError, SyntaxError):
-            # Best-effort fallback: strip the surrounding ('...',) wrapper.
-            inner = out
-            if inner.startswith("(") and inner.endswith(")"):
-                inner = inner[1:-1].rstrip(",")
-            return inner.strip().strip("'").strip('"')
+            raise DarktableError(
+                f"unparsable reply from darktable: {stdout[:200]!r}",
+                hint="The raw reply could not be parsed as a GVariant tuple.",
+            ) from None
         if isinstance(value, tuple):
             return value[0] if value else None
         return value
@@ -262,11 +280,9 @@ class Bridge:
         # Reload if absent OR if an older helper (missing the _call dispatcher) is present.
         kind = self.raw_lua("return type(dtmcp) .. '/' .. type(rawget(dtmcp or {}, '_call'))")
         if kind != "table/function":
-            # Load the helper by having darktable dofile() it from disk. We use a forward-slash
-            # path (valid for Lua io on Windows) so the argument carries no backslashes or quotes
-            # that Windows argv quoting would corrupt.
+            # Load the helper by having darktable dofile() it from disk.
             helper_uri = HELPER_PATH.as_posix()
-            self.raw_lua(f"return dofile('{helper_uri}')")
+            self.raw_lua(f"return dofile({_lua_literal(helper_uri)})")
         self._helper_loaded = True
 
     def call(self, func: str, *args: Any, timeout: float | None = None) -> Any:
