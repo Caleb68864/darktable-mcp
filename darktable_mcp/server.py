@@ -60,6 +60,25 @@ def _guard(call) -> dict[str, Any]:
     return {"ok": True, "result": result}
 
 
+def _validated_name(value: str) -> str | None:
+    """Return a trimmed, valid external name/path, or None when it is unusable."""
+    stripped = value.strip()
+    return stripped if 1 <= len(stripped) <= 255 else None
+
+
+def _recipe_result(response: dict[str, Any]) -> dict[str, Any]:
+    """Turn failed Lua recipe steps into an honest tool-level failure."""
+    result = response.get("result")
+    if not response.get("ok") or not isinstance(result, dict) or not isinstance(result.get("steps"), list):
+        return response
+    steps = result["steps"]
+    failed = sum(not isinstance(step, dict) or not step.get("ok") for step in steps)
+    if failed:
+        return {"ok": False, "error": "recipe_step_failed",
+                "message": f"{failed} of {len(steps)} recipe steps failed", "result": result}
+    return response
+
+
 @mcp.tool()
 def dt_status() -> dict[str, Any]:
     """Check whether darktable is running and report its version, Lua API, and image count."""
@@ -76,12 +95,15 @@ def dt_status() -> dict[str, Any]:
 @mcp.tool()
 def list_images(filter: str = "", limit: int = 50) -> dict[str, Any]:
     """List photos in the darktable library, optionally filtered by a filename substring."""
+    limit = max(1, min(limit, 500))
     return _guard(lambda: bridge.call("list_images", filter or None, limit))
 
 
 @mcp.tool()
 def open_in_darkroom(query: str) -> dict[str, Any]:
     """Open the first photo whose filename contains `query` in the darkroom so edits are visible."""
+    if not query.strip():
+        return {"ok": False, "error": "bad_query", "message": "query must not be empty"}
     return _guard(lambda: bridge.call("open_in_darkroom", query))
 
 
@@ -110,6 +132,8 @@ def adjust(control: str, direction: str, amount: int = 3) -> dict[str, Any]:
         }
     if direction.lower() not in controls.DIRECTIONS:
         return {"ok": False, "error": "bad_direction", "message": "direction must be 'up' or 'down'"}
+    if isinstance(amount, bool) or not isinstance(amount, int) or not 1 <= amount <= 10:
+        return {"ok": False, "error": "bad_amount", "message": "amount must be an integer from 1 to 10"}
     return _guard(lambda: bridge.call("adjust", control.lower(), direction.lower(), amount))
 
 
@@ -188,24 +212,36 @@ def list_styles() -> dict[str, Any]:
 @mcp.tool()
 def apply_style(name: str, all_selected: bool = False) -> dict[str, Any]:
     """Apply a saved style to the current darkroom photo (or the whole lighttable selection)."""
+    name = _validated_name(name)
+    if name is None:
+        return {"ok": False, "error": "bad_name", "message": "name must contain 1 to 255 characters"}
     return _guard(lambda: bridge.call("apply_style", name, all_selected))
 
 
 @mcp.tool()
 def import_style(path: str) -> dict[str, Any]:
     """Import a .dtstyle file (e.g. a downloaded style or LUT-based look pack) into darktable."""
+    path = _validated_name(path)
+    if path is None:
+        return {"ok": False, "error": "bad_name", "message": "path must contain 1 to 255 characters"}
     return _guard(lambda: bridge.call("import_style", path))
 
 
 @mcp.tool()
 def export_style(name: str, directory: str) -> dict[str, Any]:
     """Export a saved style to a .dtstyle file in `directory` (to share or back up)."""
+    name = _validated_name(name)
+    if name is None:
+        return {"ok": False, "error": "bad_name", "message": "name must contain 1 to 255 characters"}
     return _guard(lambda: bridge.call("export_style", name, directory))
 
 
 @mcp.tool()
 def delete_style(name: str) -> dict[str, Any]:
     """Delete a saved style by name."""
+    name = _validated_name(name)
+    if name is None:
+        return {"ok": False, "error": "bad_name", "message": "name must contain 1 to 255 characters"}
     return _guard(lambda: bridge.call("delete_style", name))
 
 
@@ -215,12 +251,17 @@ def copy_edit(from_query: str, all_selected: bool = False) -> dict[str, Any]:
 
     from_query: a filename substring of the photo whose edit you want to copy.
     """
+    if not from_query.strip():
+        return {"ok": False, "error": "bad_query", "message": "query must not be empty"}
     return _guard(lambda: bridge.call("copy_edit", from_query, all_selected))
 
 
 @mcp.tool()
 def create_style_from_current(name: str, description: str = "") -> dict[str, Any]:
     """Save the current photo's edit as a reusable named style."""
+    name = _validated_name(name)
+    if name is None:
+        return {"ok": False, "error": "bad_name", "message": "name must contain 1 to 255 characters"}
     return _guard(lambda: bridge.call("create_style_from_current", name, description))
 
 
@@ -293,12 +334,18 @@ def add_tag(tag: str, all_selected: bool = False) -> dict[str, Any]:
 
     all_selected: if true, tag every photo currently selected in the lighttable instead.
     """
+    tag = _validated_name(tag)
+    if tag is None:
+        return {"ok": False, "error": "bad_name", "message": "tag must contain 1 to 255 characters"}
     return _guard(lambda: bridge.call("add_tag", tag, all_selected))
 
 
 @mcp.tool()
 def remove_tag(tag: str, all_selected: bool = False) -> dict[str, Any]:
     """Detach a tag from the current photo (or the whole lighttable selection)."""
+    tag = _validated_name(tag)
+    if tag is None:
+        return {"ok": False, "error": "bad_name", "message": "tag must contain 1 to 255 characters"}
     return _guard(lambda: bridge.call("remove_tag", tag, all_selected))
 
 
@@ -325,6 +372,10 @@ def get_metadata() -> dict[str, Any]:
 @mcp.tool()
 def set_location(latitude: float, longitude: float, elevation: float | None = None) -> dict[str, Any]:
     """Geotag the current photo with GPS latitude/longitude (and optional elevation in metres)."""
+    values = (latitude, longitude) if elevation is None else (latitude, longitude, elevation)
+    if (not all(isinstance(value, (int, float)) and controls.math.isfinite(value) for value in values)
+            or not -90 <= latitude <= 90 or not -180 <= longitude <= 180):
+        return {"ok": False, "error": "bad_location", "message": "location must use finite coordinates in valid ranges"}
     return _guard(lambda: bridge.call("set_location", latitude, longitude, elevation))
 
 
@@ -333,6 +384,7 @@ def set_location(latitude: float, longitude: float, elevation: float | None = No
 @mcp.tool()
 def list_collection(limit: int = 100) -> dict[str, Any]:
     """List the photos in darktable's current collection (the active lighttable filter)."""
+    limit = max(1, min(limit, 1000))
     return _guard(lambda: bridge.call("list_collection", limit))
 
 
@@ -366,6 +418,8 @@ def export_image(path: str, format: str = "jpeg", max_size: int = 0,
     if format.lower() not in controls.EXPORT_FORMATS:
         return {"ok": False, "error": "bad_format",
                 "message": f"format must be one of {sorted(controls.EXPORT_FORMATS)}"}
+    if isinstance(max_size, bool) or not isinstance(max_size, int) or not 0 <= max_size <= 16384:
+        return {"ok": False, "error": "bad_size", "message": "max_size must be an integer from 0 to 16384"}
     path = os.path.expanduser(path)
     if os.path.exists(path) and not overwrite:
         return {"ok": False, "error": "exists", "message": f"output file already exists: {path}",
@@ -535,7 +589,7 @@ def apply_recipe(recipe: str | list, reset: bool = True) -> dict[str, Any]:
         return {"ok": False, "error": "bad_reset", "message": "reset must be a boolean"}
     # ";"-separated, not newline: gdbus turns a "\n" escape into a raw newline, which breaks
     # the Lua string literal (seen live on 5.6.2). Step names/values never contain ";".
-    return _guard(lambda: bridge.call("apply_recipe", ";".join(encoded), reset))
+    return _recipe_result(_guard(lambda: bridge.call("apply_recipe", ";".join(encoded), reset)))
 
 
 @mcp.tool()

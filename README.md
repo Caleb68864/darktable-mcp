@@ -160,11 +160,35 @@ Both `env` entries are optional — omit them to use the defaults (bin dir
 claude mcp add darktable -- "C:\path\to\dark-table-mcp\.venv\Scripts\darktable-mcp.exe"
 ```
 
+### Linux and macOS
+
+Install `gdbus` (the `glib2` package on many Linux distributions; `libglib2.0-bin` on Debian and
+Ubuntu) and ensure it is on `PATH`. darktable must be running with its DBus service available.
+No `DARKTABLE_BIN_DIR` is needed; the bridge finds `gdbus` and darktable binaries on `PATH`.
+
+For Claude Code, point to the executable in your virtual environment:
+
+```sh
+claude mcp add darktable -- /path/to/.venv/bin/darktable-mcp
+```
+
+For a JSON `mcpServers` configuration, use the same POSIX executable path:
+
+```json
+{
+  "mcpServers": {
+    "darktable": {
+      "command": "/path/to/.venv/bin/darktable-mcp"
+    }
+  }
+}
+```
+
 ### Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DARKTABLE_BIN_DIR` | `C:\Program Files\darktable\bin` | darktable's `bin` folder — where `gdbus.exe` (and `darktable.exe`) live. The bundled `gdbus` is preferred so the DBus session bus matches the one darktable registered on. |
+| `DARKTABLE_BIN_DIR` | `C:\Program Files\darktable\bin` on Windows; empty on Linux/macOS (binaries from `PATH`) | darktable's `bin` folder — where `gdbus.exe` (and `darktable.exe`) live. The bundled `gdbus` is preferred on Windows so the DBus session bus matches the one darktable registered on. |
 | `DARKTABLE_MCP_TIMEOUT` | `30` | Default per-call timeout, in seconds. Raise it for slow full-resolution exports of large raws. |
 | `DARKTABLE_CONFIG_DIR` | OS default | darktable's config dir (lock files live here). Linux/macOS `~/.config/darktable`, Windows `%LOCALAPPDATA%\darktable`. |
 | `DARKTABLE_MCP_SETTLE` | `30` | Seconds `restart_darktable` waits after darktable answers, before driving it (a just-launched GUI building thumbnails crashes under rapid actions). |
@@ -271,13 +295,13 @@ darktable otherwise leaves WB at D65 and the frame goes orange).
 | `get_selection` | — | List the photos currently selected in the lighttable. |
 | `duplicate_image` | — | Create a virtual copy of the current photo with its own independent edits. |
 | `import_images` | `path` | Import a photo file or a whole folder into the library. |
-| `export_image` | `path`, `format="jpeg"`, `max_size=0` | Export the current edited photo to a real file from inside the GUI. `format`: jpeg/png/tiff. `max_size`: cap the long edge in pixels (`0` = full resolution). The parent folder must already exist. Full-res GUI exports crashed darktable 5.6.2 on Linux — prefer `export_headless`. |
+| `export_image` | `path`, `format="jpeg"`, `max_size=0`, `overwrite=false` | Export the current edited photo to a real file from inside the GUI. `format`: jpeg/png/tiff. `max_size`: cap the long edge in pixels (`0` = full resolution). The parent folder must already exist. Existing files are refused unless `overwrite=true`. Full-res GUI exports crashed darktable 5.6.2 on Linux — prefer `export_headless`. |
 
 ### Headless rendering & culling (darktable-cli)
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `export_headless` | `query_or_path`, `out_path`, `max_size=0`, `edit_from=None` | Render with `darktable-cli` from the photo's XMP sidecar (a temp copy — the real sidecar is never touched). Flushes the live edit first if the photo is open in the darkroom; works even when the GUI is closed or hung. `edit_from` renders this raw with **another** frame's edit — ideal for a burst shot in the same light. |
+| `export_headless` | `query_or_path`, `out_path`, `max_size=0`, `edit_from=None`, `overwrite=false` | Render with `darktable-cli` from the photo's XMP sidecar (a temp copy — the real sidecar is never touched). Existing output files are refused unless `overwrite=true`. Flushes the live edit first if the photo is open in the darkroom; works even when the GUI is closed or hung. `edit_from` renders this raw with **another** frame's edit — ideal for a burst shot in the same light. |
 | `render_proofs` | `folder`, `out_dir`, `size=900` | Fast as-shot proofs of every raw in a folder (parallel, skips existing) for culling. |
 | `contact_sheet` | `paths_or_folder`, `columns=6` | A labelled grid image of proofs/exports so Claude can **see** a whole set and pick the keepers. |
 
@@ -395,6 +419,8 @@ dark-table-mcp/
 
 ### Running the tests
 
+CI runs `pytest -m "not integration"` on Python 3.10 and 3.12 (`.github/workflows/tests.yml`).
+
 ```powershell
 pytest -m "not integration"     # unit tests — mocked gdbus, no darktable needed
 pytest -m integration           # smoke tests — require a running darktable GUI
@@ -402,7 +428,7 @@ pytest -m integration           # smoke tests — require a running darktable GU
 
 Unit tests cover bridge reply-parsing and error mapping and assert that the Python and Lua control
 registries stay in sync. The integration marker is opt-in (skipped in CI) because it needs a live
-session.
+session. Non-ASCII names, including accented and Japanese text, are supported.
 
 ---
 
