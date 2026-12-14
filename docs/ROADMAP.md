@@ -2,6 +2,15 @@
 
 _Reviewed 2026-12-14 against `main` at `84f2614` (58 tests pass, 5 integration tests need a live darktable; no CI exists). Items are ordered by impact. File names are relative to the repo root._
 
+## RESUME HERE (checkpoint 2026-12-14 ~12:00 CST)
+
+- Merged: PR #1 (roadmap), PR #2 (H1-H9, H11; 85 tests, Luna audit clean).
+- Branch `ci-h10-1214` in worktree `/home/caleb/Projects/darktable-mcp-wt-1214` holds the next batch. **Uncommitted Luna work lives only in that worktree on disk** (not pushed): `.github/workflows/tests.yml` (I1, written by hand, ready) plus the output of specs 04-07.
+- Luna queue 2 (`project/specs/`, untracked, never commit it): 04 config parsing (H10), 05 server input validation + honest `apply_recipe` results, 06 tests for the 13 untested tools (depends on 05), 07 README Linux setup + `docs/INTEGRATION-CHECKLIST.md` + docs/packaging drift tests (depends on 05). State at this checkpoint: 04 and 05 running, 06 and 07 not started, no audit yet. Check `project/specs/state/` (`NN.done`, `NN.audit-clean`) and `reports/`.
+- To resume: `cd /home/caleb/Projects/darktable-mcp-wt-1214 && python3 /home/caleb/Projects/codex-luna/run_specs.py --repo $PWD --jobs 3` (done specs are kept), then `python3 /home/caleb/Projects/codex-luna/run_specs.py --repo $PWD --audit 5 --jobs 3`, then `/home/caleb/Projects/darktable-mcp/.venv/bin/python -m pytest -q -m "not integration"`, then commit everything except `project/`, open a PR, merge when green (the new CI runs on the PR), move finished rows to Done, and `git worktree remove` it.
+- StrataMD was dropped by the owner; no StrataMD branches or PRs remain open (PR #1 there was docs-only and merged).
+- Owner decisions recorded: `server.contact_sheet` keeps returning an image-of-an-error for now (reversible; change to raising once a client is confirmed to surface MCP errors). I4 (`tools/linux/` scripts) and I5 (vault path in CLAUDE.md) and the I2 version number stay with the owner.
+
 ## Open: hardening
 
 | # | File | Problem | Proposed fix |
