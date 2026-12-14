@@ -28,5 +28,8 @@ _Reviewed 2026-12-14 against `main` at `84f2614` (58 tests pass, 5 integration t
 | I4 | `tools/linux/*` | Loose scripts (`dt.py`, `rawlua.py`, `safe_recipe.sh`, `*.json` recipes) duplicate package functions and are untested. | Fold into the package CLI or delete once `apply_recipe` / `export_headless` cover them. |
 | I5 | `CLAUDE.md` | Points research notes at a Windows vault path only; a Linux checkout cannot find them. | Add a note on where the Linux copy lives (owner decision). |
 
-## Done
-_(none yet)_
+## Done (PR #2, 2026-12-14; 85 tests pass offline, Luna audit clean)
+- H1, H2, H9 (Lua escaping with `\ddd`, helper path escaped, unparsable replies raise) - `bridge.py`, `tests/test_lua_escape.py` (real `lua5.4` round-trip).
+- H3, H4, H8, H11 (restart refuses to touch locks while darktable lives, `dt_status` None-safe, `overwrite` flag on `export_image`/`export_headless` defaulting to refuse, starter styles always reset, `apply_look` stops on a failed step) - `server.py`. Decided by agent (owner may revisit): overwrite defaults to False.
+- H5, H6, H7 headless part (proof-name collisions reported, jobs clamped, raw/output checks, unreadable tiles become placeholders) - `headless.py`.
+- Still open from H7: `server.contact_sheet` still returns an image-of-an-error; H10, I1-I5.

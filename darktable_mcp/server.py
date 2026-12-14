@@ -53,8 +53,9 @@ def _guard(call) -> dict[str, Any]:
     # A Lua-level failure comes back as {"error": ...}; surface it as a diagnosable not-ok result.
     if isinstance(result, dict) and "error" in result and "ok" not in result:
         payload = {"ok": False, "error": "darktable_error", "message": result["error"]}
-        if "where" in result:
-            payload["where"] = result["where"]
+        for key in ("where", "steps", "failed_at"):
+            if key in result:
+                payload[key] = result[key]
         return payload
     return {"ok": True, "result": result}
 
@@ -63,11 +64,12 @@ def _guard(call) -> dict[str, Any]:
 def dt_status() -> dict[str, Any]:
     """Check whether darktable is running and report its version, Lua API, and image count."""
     result = _guard(lambda: bridge.call("status"))
-    if result.get("ok"):
+    if result.get("ok") and isinstance(result.get("result"), dict):
         try:
             result["result"]["view"] = bridge.raw_lua('local dt=require "darktable"; return dt.gui.current_view().id')
         except Exception:
-            result["result"]["view"] = None
+            if isinstance(result.get("result"), dict):
+                result["result"]["view"] = None
     return result
 
 
@@ -133,7 +135,13 @@ def apply_look(look: str) -> dict[str, Any]:
         }
 
     def run() -> dict[str, Any]:
-        steps = [bridge.call("adjust", c, d, a) for c, d, a in seq]
+        steps = []
+        for index, (control, direction, amount) in enumerate(seq):
+            step = bridge.call("adjust", control, direction, amount)
+            if isinstance(step, dict) and "error" in step:
+                return {"error": step["error"], "where": step.get("where", "apply_look"),
+                        "steps": steps, "failed_at": index}
+            steps.append(step)
         return {"look": look.lower(), "steps": steps}
 
     return _guard(run)
@@ -151,20 +159,22 @@ def build_starter_styles(image_query: str) -> dict[str, Any]:
         opened = bridge.call("open_in_darkroom", image_query)
         if isinstance(opened, dict) and opened.get("error"):
             return opened
-        created, skipped = [], []
-        existing = {s["name"] for s in bridge.call("list_styles").get("styles", [])}
-        for name, seq in controls.STARTER_STYLES.items():
-            style_name = f"MCP - {name}"
-            if style_name in existing:
-                skipped.append(style_name)
-                continue
+        try:
+            created, skipped = [], []
+            existing = {s["name"] for s in bridge.call("list_styles").get("styles", [])}
+            for name, seq in controls.STARTER_STYLES.items():
+                style_name = f"MCP - {name}"
+                if style_name in existing:
+                    skipped.append(style_name)
+                    continue
+                bridge.call("reset_current")
+                for c, d, a in seq:
+                    bridge.call("adjust", c, d, a)
+                bridge.call("create_style_from_current", style_name, f"darktable-mcp starter: {name}")
+                created.append(style_name)
+            return {"created": created, "skipped": skipped}
+        finally:
             bridge.call("reset_current")
-            for c, d, a in seq:
-                bridge.call("adjust", c, d, a)
-            bridge.call("create_style_from_current", style_name, f"darktable-mcp starter: {name}")
-            created.append(style_name)
-        bridge.call("reset_current")
-        return {"created": created, "skipped": skipped}
 
     return _guard(run)
 
@@ -345,7 +355,8 @@ def import_images(path: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def export_image(path: str, format: str = "jpeg", max_size: int = 0) -> dict[str, Any]:
+def export_image(path: str, format: str = "jpeg", max_size: int = 0,
+                 overwrite: bool = False) -> dict[str, Any]:
     """Export the current photo (with its edits) to a real file.
 
     format: jpeg/png/tiff. max_size: cap the long edge in pixels (0 = full resolution).
@@ -355,6 +366,10 @@ def export_image(path: str, format: str = "jpeg", max_size: int = 0) -> dict[str
     if format.lower() not in controls.EXPORT_FORMATS:
         return {"ok": False, "error": "bad_format",
                 "message": f"format must be one of {sorted(controls.EXPORT_FORMATS)}"}
+    path = os.path.expanduser(path)
+    if os.path.exists(path) and not overwrite:
+        return {"ok": False, "error": "exists", "message": f"output file already exists: {path}",
+                "hint": "pass overwrite=True"}
     parent = os.path.dirname(path)
     if parent and not os.path.isdir(parent):
         return {"ok": False, "error": "bad_path",
@@ -383,6 +398,11 @@ def restart_darktable(confirm: bool = False) -> dict[str, Any]:
         step = time.monotonic()
         bridge_module._stop_darktable(timeout=10)
         timings["stop_seconds"] = round(time.monotonic() - step, 3)
+
+        if bridge_module._process_running():
+            return {"ok": False, "error": "stop_failed",
+                    "message": "darktable is still running after the stop request.",
+                    "hint": "Close darktable before retrying; locks were left untouched."}
 
         step = time.monotonic()
         removed = bridge_module._remove_stale_locks()
@@ -547,9 +567,12 @@ def _headless_image_path(image: dict[str, Any]) -> Path:
 
 @mcp.tool()
 def export_headless(query_or_path: str, out_path: str, max_size: int = 0,
-                    edit_from: str | None = None) -> dict[str, Any]:
+                    edit_from: str | None = None, overwrite: bool = False) -> dict[str, Any]:
     """Render a library photo with darktable-cli; use edit_from to reuse another frame's XMP."""
     output = Path(out_path).expanduser()
+    if output.exists() and not overwrite:
+        return {"ok": False, "error": "exists", "message": f"output file already exists: {output}",
+                "hint": "pass overwrite=True"}
     if output.parent != Path(".") and not output.parent.is_dir():
         return {"ok": False, "error": "bad_path", "message": f"output folder does not exist: {output.parent}",
                 "hint": "Create the folder first, or choose an existing one."}
@@ -580,7 +603,7 @@ def export_headless(query_or_path: str, out_path: str, max_size: int = 0,
             if not Path(xmp).is_file():
                 return {"ok": False, "error": "bad_path", "message": f"XMP sidecar does not exist: {xmp}"}
         from . import headless
-        rendered = headless.render(raw_path, output, xmp=xmp, max_size=max_size)
+        rendered = headless.render(raw_path, output, xmp=xmp, max_size=max_size, overwrite=overwrite)
         return {"ok": True, "result": rendered}
     except Exception as exc:  # noqa: BLE001 - MCP tools return structured failures
         return {"ok": False, "error": "render_error", "message": str(exc),
