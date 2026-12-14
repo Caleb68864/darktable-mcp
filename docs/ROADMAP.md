@@ -2,6 +2,24 @@
 
 _Reviewed 2026-12-14 against `main` at `84f2614` (58 tests pass, 5 integration tests need a live darktable; no CI exists). Items are ordered by impact. File names are relative to the repo root._
 
+## RESUME HERE (checkpoint 2026-12-14 ~12:10 CST; Codex/Luna paused by the owner)
+
+- Merged: PR #1 (roadmap), PR #2 (H1-H9, H11; 85 tests, Luna audit clean).
+- **Resume needs Codex: the owner paused it on 2026-12-14.** Do not restart Luna until told.
+- Luna queue 2 was stopped mid-run. Worktree `/home/caleb/Projects/darktable-mcp-wt-1214`, branch `ci-h10-1214`. Its output is committed and pushed as a commit titled "WIP: Luna specs 04-07, unaudited, queue stopped mid-run" (draft PR, **do not merge unaudited**). The specs themselves (`project/specs/`, untracked) exist only in that worktree.
+- Per spec: 04 config parsing H10 (`config.py`, `bridge.diagnose`): runner verified (`04.done`), audit not run. 05 server input validation and honest `apply_recipe` (`server.py`): runner verified, audit not run. 06 tests for the 13 untested tools: runner verified, audit not run. 07 README Linux setup, `docs/INTEGRATION-CHECKLIST.md`, docs/packaging drift tests: killed after writing its report (report says done), no `07.done`, audit not run.
+- Full suite on the worktree with all of that: **157 passed, 5 deselected** (was 85).
+- CI (I1, `.github/workflows/tests.yml`, written by hand, no Codex) ships in its own docs/config-only PR from branch `ci-workflow-1214`.
+- To resume when Codex is allowed: `cd /home/caleb/Projects/darktable-mcp-wt-1214 && python3 /home/caleb/Projects/codex-luna/run_specs.py --repo $PWD --audit 5 --jobs 3` (spec 07 may need `--only 07` first to get its `.done`), re-run the suite, mark the draft PR ready, merge when CI is green, move rows to Done, remove the worktree.
+- StrataMD was dropped by the owner; nothing is open there.
+- Decided by agent (owner may revisit): `server.contact_sheet` keeps returning an image-of-an-error (reversible; switch to raising once a client is confirmed to surface MCP errors). I4 (`tools/linux/` scripts), I5 (vault path in CLAUDE.md) and the I2 version number stay with the owner.
+- Awaiting audit (in the WIP commit): H10, review items V1-V7 below, tool-coverage tests (T1), README/checklist/drift tests (D1).
+
+## Review items found 2026-12-14 (fixed in the unaudited WIP commit)
+- V1 `open_in_darkroom("")` / `copy_edit("")` matched the first library image silently; V2 `adjust` amount 1..10 unchecked; V3 `list_images`/`list_collection` limits unbounded; V4 `set_location` ranges unchecked; V5 `export_image` size unchecked; V6 empty tag/style names accepted; V7 `apply_recipe` reported ok when a step failed.
+- T1: 13 tools had no test that named them. D1: README was Windows-only, undocumented `overwrite`, no integration checklist.
+- Still open from the review (needs Lua/live work): `open_in_darkroom` and `copy_edit` pick the first of several same-named files without reporting the match count; `dtmcp.apply_recipe` leaves a nil hole for an unknown step kind (Python validates first, so unreachable today).
+
 ## Open: hardening
 
 | # | File | Problem | Proposed fix |

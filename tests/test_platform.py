@@ -101,6 +101,9 @@ def test_restart_orders_stop_cleanup_launch_poll_and_settle(monkeypatch):
     monkeypatch.setattr(bridge_mod, "_launch_darktable", lambda: calls.append("launch"))
     monkeypatch.setattr(server, "dt_status", lambda: calls.append("poll") or {"ok": True})
     monkeypatch.setattr(config, "settle_seconds", lambda: 0)
+    # restart_darktable checks the process after stopping it; do not run a real pgrep, whose
+    # subprocess wait loop calls the (patched, global) time.sleep on a slow runner.
+    monkeypatch.setattr(bridge_mod, "_process_running", lambda: False)
     monkeypatch.setattr(server.time, "sleep", lambda seconds: calls.append("settle"))
     server.bridge._helper_loaded = True
     result = server.restart_darktable(confirm=True)
