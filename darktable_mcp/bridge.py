@@ -94,6 +94,9 @@ def _process_running() -> bool:
     return bool(_process_ids())
 
 
+KILL_WAIT_SECONDS = 5.0
+
+
 def _stop_darktable(timeout: float = 10) -> None:
     """Terminate darktable, escalating to a force kill after the grace period."""
     ids = _process_ids()
@@ -120,6 +123,11 @@ def _stop_darktable(timeout: float = 10) -> None:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+    # A forced kill is not instant: give the OS a moment to reap the process before callers
+    # check whether it is gone (otherwise a successful kill can be reported as stop_failed).
+    reaped = time.monotonic() + KILL_WAIT_SECONDS
+    while _process_running() and time.monotonic() < reaped:
+        time.sleep(0.1)
 
 
 def _remove_stale_locks() -> list[str]:
@@ -143,7 +151,10 @@ def darktable_launchable() -> bool:
 def _launch_darktable() -> subprocess.Popen:
     """Launch darktable detached and capture startup output in the system temp directory."""
     log_path = os.path.join(tempfile.gettempdir(), "darktable-mcp.log")
-    log = open(log_path, "a", encoding="utf-8")
+    try:
+        log: Any = open(log_path, "a", encoding="utf-8")
+    except OSError:  # e.g. a log file owned by another user: launching matters more than logging
+        log = subprocess.DEVNULL
     kwargs: dict[str, Any] = {"stdout": log, "stderr": subprocess.STDOUT, "close_fds": True}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -157,7 +168,8 @@ def _launch_darktable() -> subprocess.Popen:
             hint="Install darktable, put it on PATH, or set DARKTABLE_BIN_DIR to its bin folder.",
         ) from exc
     finally:
-        log.close()
+        if log is not subprocess.DEVNULL:
+            log.close()
 
 
 def _lua_literal(value: Any) -> str:
@@ -195,6 +207,26 @@ def _lua_literal(value: Any) -> str:
     return '"' + "".join(escaped) + '"'
 
 
+def _gvariant_string(text: str) -> str:
+    """Quote text as a GVariant string literal so gdbus passes it through unmodified.
+
+    gdbus otherwise parses a bare argument itself: it consumes backslash escapes, drops
+    control characters and rejects double quotes, corrupting any Lua string literal in it.
+    """
+    out = []
+    for char in text:
+        code = ord(char)
+        if char == "\\":
+            out.append("\\\\")
+        elif char == "'":
+            out.append("\\'")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(char)
+    return "'" + "".join(out) + "'"
+
+
 class Bridge:
     def __init__(self, gdbus: str | None = None, timeout: float | None = None) -> None:
         self._gdbus = gdbus or config.gdbus_path()
@@ -213,7 +245,7 @@ class Bridge:
             "--method", config.DBUS_LUA_METHOD,
             # "--" ends option parsing so a Lua string starting with "-" (e.g. a "--" comment)
             # is never mistaken for a gdbus flag.
-            "--", lua,
+            "--", _gvariant_string(lua),
         ]
         t = timeout if timeout is not None else self._timeout
         try:

@@ -275,12 +275,31 @@ function dtmcp.apply_recipe(steps, reset)
     elseif kind == "module" then
       local id = MODULES[name]
       local enabled = val == "true"
-      dt.gui.action("iop/" .. id, 0, "enable", enabled and "on" or "off", 1)
-      result = { ok = true, path = "iop/" .. id, readback = enabled }
+      if not id then
+        result = { ok = false, error = "unknown module: " .. tostring(name) }
+      else
+        local okc, errc = pcall(dt.gui.action, "iop/" .. id, 0, "enable", enabled and "on" or "off", 1)
+        if okc then
+          result = { ok = true, path = "iop/" .. id, readback = enabled }
+        else
+          result = { ok = false, path = "iop/" .. id, error = tostring(errc) }
+        end
+      end
     elseif kind == "white_balance" then
-      local path = "iop/temperature/settings/" .. WHITE_BALANCE[name]
-      dt.gui.action(path, 0, "", "on", 1)
-      result = { ok = true, path = path, readback = name }
+      local preset = WHITE_BALANCE[name]
+      if not preset then
+        result = { ok = false, error = "unknown white balance mode: " .. tostring(name) }
+      else
+        local path = "iop/temperature/settings/" .. preset
+        local okc, errc = pcall(dt.gui.action, path, 0, "", "on", 1)
+        if okc then
+          result = { ok = true, path = path, readback = name }
+        else
+          result = { ok = false, path = path, error = tostring(errc) }
+        end
+      end
+    else
+      result = { ok = false, error = "unknown step kind: " .. tostring(kind) }
     end
     results[#results + 1] = result
     dt.control.sleep(400)

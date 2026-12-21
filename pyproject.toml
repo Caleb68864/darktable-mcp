@@ -30,4 +30,5 @@ packages = ["darktable_mcp"]
 testpaths = ["tests"]
 markers = [
     "integration: requires a running darktable GUI (deselect with '-m \"not integration\"')",
+    "gdbus: round-trips strings through a real gdbus and a stub D-Bus service (not a live darktable)",
 ]
