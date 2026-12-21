@@ -78,6 +78,24 @@ def _local_path(value: str, kind: str) -> tuple[str | None, dict[str, Any] | Non
     return str(path), None
 
 
+def _bad_int(value: Any, name: str, low: int, high: int, clamp: bool = False) -> dict[str, Any] | None:
+    """Return an error payload unless `value` is a real int (not bool) within low..high."""
+    if isinstance(value, bool) or not isinstance(value, int) or (not clamp and not low <= value <= high):
+        return {"ok": False, "error": f"bad_{name}", "message": f"{name} must be an integer from {low} to {high}"}
+    return None
+
+
+def _bad_text(value: Any, name: str, maximum: int = 10000, required: bool = False) -> dict[str, Any] | None:
+    """Return an error payload unless `value` is a string of acceptable length."""
+    if not isinstance(value, str):
+        return {"ok": False, "error": f"bad_{name}", "message": f"{name} must be text"}
+    if required and not value.strip():
+        return {"ok": False, "error": f"bad_{name}", "message": f"{name} must not be empty"}
+    if len(value) > maximum:
+        return {"ok": False, "error": f"bad_{name}", "message": f"{name} is longer than {maximum} characters"}
+    return None
+
+
 def _recipe_result(response: dict[str, Any]) -> dict[str, Any]:
     """Turn failed Lua recipe steps into an honest tool-level failure."""
     result = response.get("result")
@@ -107,6 +125,9 @@ def dt_status() -> dict[str, Any]:
 @mcp.tool()
 def list_images(filter: str = "", limit: int = 50) -> dict[str, Any]:
     """List photos in the darktable library, optionally filtered by a filename substring."""
+    error = _bad_text(filter, "filter", 255) or _bad_int(limit, "limit", 1, 500, clamp=True)
+    if error:
+        return error
     limit = max(1, min(limit, 500))
     return _guard(lambda: bridge.call("list_images", filter or None, limit))
 
@@ -190,6 +211,10 @@ def build_starter_styles(image_query: str) -> dict[str, Any]:
     Pass a filename substring for any photo to build on (its edits are reset afterward, so the
     photo is left untouched). Adds reusable styles Claude can later `apply_style`.
     """
+
+    error = _bad_text(image_query, "query", 255, required=True)
+    if error:
+        return error
 
     def run() -> dict[str, Any]:
         opened = bridge.call("open_in_darkroom", image_query)
@@ -277,6 +302,9 @@ def create_style_from_current(name: str, description: str = "") -> dict[str, Any
     name = _validated_name(name)
     if name is None:
         return {"ok": False, "error": "bad_name", "message": "name must contain 1 to 255 characters"}
+    error = _bad_text(description, "description")
+    if error:
+        return error
     return _guard(lambda: bridge.call("create_style_from_current", name, description))
 
 
@@ -288,7 +316,9 @@ def get_preview(max_size: int = 1024) -> Image:
     Call this after making changes to check how the photo looks, then decide what to adjust next.
     Raises with a clear message if darktable is not running or no photo is open.
     """
-    max_size = max(64, min(int(max_size or 1024), 4096))  # keep previews sane and fast
+    if _bad_int(max_size, "max_size", 64, 4096, clamp=True):
+        raise ValueError("max_size must be an integer")
+    max_size = max(64, min(max_size, 4096))  # keep previews sane and fast
     fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="dtmcp_preview_")
     os.close(fd)
     try:
@@ -324,7 +354,7 @@ def set_rating(rating: int, all_selected: bool = False) -> dict[str, Any]:
 
     all_selected: if true, apply to every photo currently selected in the lighttable instead.
     """
-    if not -1 <= rating <= 5:
+    if _bad_int(rating, "rating", -1, 5):
         return {"ok": False, "error": "bad_rating", "message": "rating must be -1 to 5"}
     return _guard(lambda: bridge.call("set_rating", rating, all_selected))
 
@@ -375,6 +405,9 @@ def set_metadata(field: str, value: str) -> dict[str, Any]:
     """Set a metadata field (title/creator/publisher/rights/description) on the current photo."""
     if field.lower() not in controls.METADATA_FIELDS:
         return {"ok": False, "error": "bad_field", "message": f"field must be one of {sorted(controls.METADATA_FIELDS)}"}
+    error = _bad_text(value, "value")
+    if error:
+        return error
     return _guard(lambda: bridge.call("set_metadata", field.lower(), value))
 
 
@@ -399,6 +432,9 @@ def set_location(latitude: float, longitude: float, elevation: float | None = No
 @mcp.tool()
 def list_collection(limit: int = 100) -> dict[str, Any]:
     """List the photos in darktable's current collection (the active lighttable filter)."""
+    error = _bad_int(limit, "limit", 1, 1000, clamp=True)
+    if error:
+        return error
     limit = max(1, min(limit, 1000))
     return _guard(lambda: bridge.call("list_collection", limit))
 
@@ -641,6 +677,11 @@ def _headless_image_path(image: dict[str, Any]) -> Path:
 def export_headless(query_or_path: str, out_path: str, max_size: int = 0,
                     edit_from: str | None = None, overwrite: bool = False) -> dict[str, Any]:
     """Render a library photo with darktable-cli; use edit_from to reuse another frame's XMP."""
+    error = (_bad_text(query_or_path, "query_or_path", 4096, required=True)
+             or _bad_text(out_path, "out_path", 4096, required=True)
+             or _bad_int(max_size, "max_size", 0, 16384))
+    if error:
+        return error
     output = Path(out_path).expanduser()
     if output.exists() and not overwrite:
         return {"ok": False, "error": "exists", "message": f"output file already exists: {output}",
@@ -685,6 +726,9 @@ def export_headless(query_or_path: str, out_path: str, max_size: int = 0,
 @mcp.tool()
 def render_proofs(folder: str, out_dir: str, size: int = 900) -> dict[str, Any]:
     """Create small as-shot JPEG proofs for raw photos in a folder, skipping existing proofs."""
+    error = _bad_int(size, "size", 16, 16384)
+    if error:
+        return error
     try:
         from . import headless
         return {"ok": True, "result": headless.render_proofs(folder, out_dir, size=size)}
