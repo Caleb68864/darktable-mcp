@@ -96,6 +96,7 @@ def test_restart_requires_confirmation():
 
 def test_restart_orders_stop_cleanup_launch_poll_and_settle(monkeypatch):
     calls = []
+    monkeypatch.setattr(bridge_mod, "darktable_launchable", lambda: True)
     monkeypatch.setattr(bridge_mod, "_stop_darktable", lambda timeout: calls.append("term"))
     monkeypatch.setattr(bridge_mod, "_remove_stale_locks", lambda: calls.append("locks") or ["a.lock"])
     monkeypatch.setattr(bridge_mod, "_launch_darktable", lambda: calls.append("launch"))

@@ -110,3 +110,93 @@ def test_get_preview_rejects_non_integer_size(monkeypatch):
     _no_bridge(monkeypatch)
     with pytest.raises(ValueError, match="integer"):
         server.get_preview("big")
+
+
+# --- bug hunt: bridge replies, concurrency, missing darktable, long names -----------------
+
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from darktable_mcp import bridge as bridge_mod  # noqa: E402
+
+
+def test_truncated_json_reply_is_an_error_not_a_string(monkeypatch):
+    b = bridge_mod.Bridge(gdbus="gdbus")
+    b._helper_loaded = True
+    monkeypatch.setattr(b, "raw_lua", lambda *a, **k: '{"images": [{"name": "a"')
+    with pytest.raises(bridge_mod.DarktableError, match="malformed reply"):
+        b.call("list_images")
+
+
+def test_plain_text_reply_is_still_returned(monkeypatch):
+    b = bridge_mod.Bridge(gdbus="gdbus")
+    b._helper_loaded = True
+    monkeypatch.setattr(b, "raw_lua", lambda *a, **k: "just text")
+    assert b.call("x") == "just text"
+
+
+def test_concurrent_calls_are_serialised(monkeypatch):
+    b = bridge_mod.Bridge(gdbus="gdbus")
+    b._helper_loaded = True
+    active, peak = [0], [0]
+    guard = threading.Lock()
+
+    def slow(*a, **k):
+        with guard:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.02)
+        with guard:
+            active[0] -= 1
+        return "{}"
+
+    monkeypatch.setattr(b, "raw_lua", slow)
+    threads = [threading.Thread(target=b.call, args=("x",)) for _ in range(6)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert peak[0] == 1
+
+
+def test_restart_refuses_before_stopping_when_darktable_missing(monkeypatch):
+    monkeypatch.setattr(bridge_mod, "darktable_launchable", lambda: False)
+    monkeypatch.setattr(bridge_mod, "_stop_darktable", lambda timeout: pytest.fail("must not stop darktable"))
+    result = server.restart_darktable(confirm=True)
+    assert result["ok"] is False and result["error"] == "darktable_not_found"
+
+
+def test_launch_failure_is_a_clear_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(bridge_mod.config, "darktable_exe", lambda: str(tmp_path / "nope"))
+    monkeypatch.setattr(bridge_mod.tempfile, "gettempdir", lambda: str(tmp_path))
+    with pytest.raises(bridge_mod.DarktableError, match="could not launch"):
+        bridge_mod._launch_darktable()
+
+
+def test_overlong_output_names_are_rejected(monkeypatch, tmp_path):
+    _no_bridge(monkeypatch)
+    name = str(tmp_path / ("a" * 300 + ".jpg"))
+    assert server.export_image(name)["ok"] is False
+    assert server.export_headless("x", name)["error"] == "bad_out_path"
+
+
+def test_lua_json_encoder_keeps_integers_exact_and_floats_precise(tmp_path):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    lua = shutil.which("lua5.4") or shutil.which("lua")
+    if not lua:
+        pytest.skip("Lua interpreter is not installed")
+    helper = Path(bridge_mod.HELPER_PATH).as_posix()
+    script = tmp_path / "enc.lua"
+    script.write_text(
+        'package.preload["darktable"] = function() return setmetatable({}, {__index = function() '
+        "return setmetatable({}, {__index = function() return function() end end, "
+        "__call = function() end}) end}) end\n"
+        f'dofile("{helper}")\n'
+        "print(dtmcp._encode({id = 1234567, lat = 48.858370, inf = math.huge, nan = 0/0}))\n",
+        encoding="utf-8",
+    )
+    out = subprocess.run([lua, str(script)], capture_output=True, text=True, check=True).stdout
+    data = json.loads(out)
+    assert data == {"id": 1234567, "lat": 48.85837, "inf": None, "nan": None}

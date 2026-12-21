@@ -475,6 +475,8 @@ def export_image(path: str, format: str = "jpeg", max_size: int = 0,
     if isinstance(max_size, bool) or not isinstance(max_size, int) or not 0 <= max_size <= 16384:
         return {"ok": False, "error": "bad_size", "message": "max_size must be an integer from 0 to 16384"}
     path = os.path.expanduser(path)
+    if len(os.path.basename(path).encode("utf-8", "replace")) > 255:
+        return {"ok": False, "error": "bad_path", "message": "output file name is longer than 255 bytes"}
     if os.path.exists(path) and not overwrite:
         return {"ok": False, "error": "exists", "message": f"output file already exists: {path}",
                 "hint": "pass overwrite=True"}
@@ -500,6 +502,11 @@ def restart_darktable(confirm: bool = False) -> dict[str, Any]:
     from . import config
     from . import bridge as bridge_module
 
+    if not bridge_module.darktable_launchable():
+        # Check before stopping anything: closing a working darktable we cannot relaunch is worse.
+        return {"ok": False, "error": "darktable_not_found",
+                "message": f"darktable executable not found: {config.darktable_exe()}",
+                "hint": "Install darktable, put it on PATH, or set DARKTABLE_BIN_DIR; nothing was stopped."}
     started = time.monotonic()
     timings: dict[str, float] = {}
     try:
@@ -683,6 +690,8 @@ def export_headless(query_or_path: str, out_path: str, max_size: int = 0,
     if error:
         return error
     output = Path(out_path).expanduser()
+    if len(output.name.encode("utf-8", "replace")) > 255:
+        return {"ok": False, "error": "bad_out_path", "message": "output file name is longer than 255 bytes"}
     if output.exists() and not overwrite:
         return {"ok": False, "error": "exists", "message": f"output file already exists: {output}",
                 "hint": "pass overwrite=True"}
