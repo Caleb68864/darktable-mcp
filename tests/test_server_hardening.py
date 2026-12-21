@@ -10,6 +10,7 @@ import darktable_mcp.bridge as bridge_mod
 
 def test_01_restart_does_not_cleanup_or_launch_if_process_survives(monkeypatch):
     calls = []
+    monkeypatch.setattr(bridge_mod, "darktable_launchable", lambda: True)
     monkeypatch.setattr(bridge_mod, "_stop_darktable", lambda timeout: calls.append("stop"))
     monkeypatch.setattr(bridge_mod, "_process_running", lambda: True)
     monkeypatch.setattr(bridge_mod, "_remove_stale_locks", lambda: calls.append("locks"))

@@ -11,9 +11,11 @@ import ast
 import json
 import math
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -132,6 +134,12 @@ def _remove_stale_locks() -> list[str]:
     return removed
 
 
+def darktable_launchable() -> bool:
+    """Whether the darktable executable can be found (checked before stopping a running one)."""
+    exe = config.darktable_exe()
+    return os.path.isfile(exe) or shutil.which(exe) is not None
+
+
 def _launch_darktable() -> subprocess.Popen:
     """Launch darktable detached and capture startup output in the system temp directory."""
     log_path = os.path.join(tempfile.gettempdir(), "darktable-mcp.log")
@@ -143,6 +151,11 @@ def _launch_darktable() -> subprocess.Popen:
         kwargs["start_new_session"] = True
     try:
         return subprocess.Popen([config.darktable_exe()], **kwargs)
+    except OSError as exc:
+        raise DarktableError(
+            f"could not launch darktable ({config.darktable_exe()!r}): {exc}",
+            hint="Install darktable, put it on PATH, or set DARKTABLE_BIN_DIR to its bin folder.",
+        ) from exc
     finally:
         log.close()
 
@@ -187,6 +200,7 @@ class Bridge:
         self._gdbus = gdbus or config.gdbus_path()
         self._timeout = timeout if timeout is not None else config.default_timeout()
         self._helper_loaded = False
+        self._lock = threading.RLock()
 
     # -- low level ---------------------------------------------------------
 
@@ -301,14 +315,20 @@ class Bridge:
         Uses ``dtmcp._call`` so a Lua error inside the helper comes back as a structured
         ``{"error": ...}`` result instead of a raw DBus error.
         """
-        self.ensure_helper()
-        arglist = ", ".join(_lua_literal(a) for a in (func, *args))
-        result = self.raw_lua(f"return dtmcp._call({arglist})", timeout=timeout)
+        with self._lock:  # one gdbus conversation at a time; bootstrap state is shared
+            self.ensure_helper()
+            arglist = ", ".join(_lua_literal(a) for a in (func, *args))
+            result = self.raw_lua(f"return dtmcp._call({arglist})", timeout=timeout)
         if result is None or result == "":
             return None
         try:
             return json.loads(result)
         except (TypeError, json.JSONDecodeError):
+            if isinstance(result, str) and result.lstrip()[:1] in ("{", "["):
+                raise DarktableError(
+                    f"malformed reply from darktable's Lua helper: {result[:200]!r}",
+                    hint="The reply looked like JSON but was cut off or corrupt; retry the call.",
+                ) from None
             return result
 
     def diagnose(self) -> dict[str, Any]:

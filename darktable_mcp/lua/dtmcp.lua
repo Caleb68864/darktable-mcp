@@ -22,8 +22,9 @@ local function encode(v)
   if v == nil then return "null"
   elseif t == "boolean" then return tostring(v)
   elseif t == "number" then
-    if v ~= v then return "null" end        -- NaN -> null
-    return string.format("%.6g", v)
+    if v ~= v or v == math.huge or v == -math.huge then return "null" end  -- NaN/inf -> null
+    if math.type(v) == "integer" then return string.format("%d", v) end    -- ids, sizes: exact
+    return string.format("%.12g", v)
   elseif t == "string" then return '"' .. esc(v) .. '"'
   elseif t == "table" then
     local n = 0
