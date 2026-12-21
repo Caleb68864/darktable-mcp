@@ -14,6 +14,9 @@ _Reviewed 2026-12-14 against `main` at `84f2614` (58 tests pass, 5 integration t
 - Decided by agent (owner may revisit): `server.contact_sheet` keeps returning an image-of-an-error (reversible; switch to raising once a client is confirmed to surface MCP errors). I4 (`tools/linux/` scripts), I5 (vault path in CLAUDE.md) and the I2 version number stay with the owner.
 - 2026-12-21 blitz: PR #4 reviewed by hand (no Codex), 157 tests pass on 3.x locally and in CI; H10, V1-V7, T1, D1 are done. Next: further hardening (see new items H12+ below).
 
+## Fixed in 2026-12-21 blitz (H12)
+- H12: `render_proofs` size and `render` max_size bounded (16..16384); `contact_sheet` capped at 500 images and 30 columns; lone surrogates in tool text give a clear error instead of a UnicodeEncodeError; missing-gdbus hint names the Linux package. Still open: `list_images` etc. rely on MCP schema for non-int limits.
+
 ## Review items found 2026-12-14 (fixed; reviewed and merged 2026-12-21 via PR #4, spec 07 verified complete)
 - V1 `open_in_darkroom("")` / `copy_edit("")` matched the first library image silently; V2 `adjust` amount 1..10 unchecked; V3 `list_images`/`list_collection` limits unbounded; V4 `set_location` ranges unchecked; V5 `export_image` size unchecked; V6 empty tag/style names accepted; V7 `apply_recipe` reported ok when a step failed.
 - T1: 13 tools had no test that named them. D1: README was Windows-only, undocumented `overwrite`, no integration checklist.

@@ -46,6 +46,10 @@ def find_cli() -> str:
     )
 
 
+MAX_EDGE = 16384
+MAX_SHEET_IMAGES = 500
+
+
 def render(
     raw: str | os.PathLike[str],
     out: str | os.PathLike[str],
@@ -64,8 +68,8 @@ def render(
         raise FileNotFoundError(f"raw file does not exist: {raw_path}")
     if not out_path.parent.is_dir():
         raise FileNotFoundError(f"output folder does not exist: {out_path.parent}")
-    if max_size < 0:
-        raise ValueError("max_size must be zero or greater")
+    if max_size < 0 or max_size > MAX_EDGE:
+        raise ValueError(f"max_size must be between 0 and {MAX_EDGE}")
     quality = max(1, min(int(quality), 100))
     selected_xmp = Path(xmp) if xmp is not None else Path(str(raw_path) + ".xmp")
     if not apply_xmp or (xmp is None and not selected_xmp.is_file()):
@@ -109,6 +113,8 @@ def render_proofs(
     exts: Iterable[str] = DEFAULT_EXTS,
 ) -> dict[str, object]:
     """Render as-shot JPEG proofs for raw files in one folder, skipping existing proofs."""
+    if not 16 <= size <= MAX_EDGE:
+        raise ValueError(f"size must be between 16 and {MAX_EDGE} pixels")
     source, destination = Path(folder), Path(out_dir)
     if not source.is_dir():
         raise NotADirectoryError(f"source folder does not exist: {source}")
@@ -159,7 +165,9 @@ def contact_sheet(
     paths = [Path(p) for p in images]
     if not paths:
         raise ValueError("at least one image is required")
-    columns = min(len(paths), max(1, int(columns)))
+    if len(paths) > MAX_SHEET_IMAGES:
+        raise ValueError(f"too many images for one contact sheet ({len(paths)}); the limit is {MAX_SHEET_IMAGES}")
+    columns = min(len(paths), max(1, min(int(columns), 30)))
     max_size = max(1, int(max_size))
     tile = max(1, min(320, max_size // columns))
     label_h = 24 if label else 0

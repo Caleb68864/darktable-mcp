@@ -158,7 +158,12 @@ def _lua_literal(value: Any) -> str:
             raise ValueError("non-finite floats are not valid Lua literals")
         return repr(value)
     escaped = []
-    for char in str(value):
+    text = str(value)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("text contains unpaired surrogate characters and cannot be sent to darktable") from exc
+    for char in text:
         code = ord(char)
         if char == "\\":
             escaped.append("\\\\")
@@ -202,8 +207,13 @@ class Bridge:
         except FileNotFoundError as exc:
             raise DarktableError(
                 f"gdbus not found at {self._gdbus!r}.",
-                hint="Set the DARKTABLE_BIN_DIR environment variable to your darktable "
-                "'bin' directory (the folder containing gdbus.exe and darktable.exe).",
+                hint=(
+                    "Set the DARKTABLE_BIN_DIR environment variable to your darktable "
+                    "'bin' directory (the folder containing gdbus.exe and darktable.exe)."
+                    if config._is_windows() else
+                    "Install gdbus (package glib2, or libglib2.0-bin on Debian/Ubuntu) and make "
+                    "sure it is on PATH, or set DARKTABLE_BIN_DIR to the folder that contains it."
+                ),
             ) from exc
         except OSError as exc:  # pragma: no cover - unexpected spawn failure
             raise DarktableError(f"failed to run gdbus: {exc}", hint="Check the gdbus path and permissions.") from exc
