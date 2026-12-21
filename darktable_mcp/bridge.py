@@ -312,6 +312,7 @@ class Bridge:
             "darktable_path": config.darktable_exe(),
             "lock_files": _lock_files(),
             "timeout_seconds": self._timeout,
+            "config_warnings": config.warnings(),
             "process_running": _process_running(),
         }
         try:

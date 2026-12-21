@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import ntpath
+import math
 import shutil
 import sys
 
@@ -57,9 +58,33 @@ def darktable_exe() -> str:
     return shutil.which("darktable") or "darktable"
 
 
+def env_float(name: str, default: float, minimum: float, maximum: float) -> tuple[float, str | None]:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default, None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default, f"{name} has invalid value {raw!r}; using default {default:g}."
+    if not math.isfinite(value) or not minimum <= value <= maximum:
+        return default, f"{name} has invalid value {raw!r}; expected {minimum:g}..{maximum:g}, using default {default:g}."
+    return value, None
+
+
 def default_timeout() -> float:
-    return float(os.environ.get("DARKTABLE_MCP_TIMEOUT", "30"))
+    return env_float("DARKTABLE_MCP_TIMEOUT", 30, 1, 3600)[0]
 
 
 def settle_seconds() -> float:
-    return float(os.environ.get("DARKTABLE_MCP_SETTLE", "30"))
+    return env_float("DARKTABLE_MCP_SETTLE", 30, 0, 300)[0]
+
+
+def warnings() -> list[str]:
+    return [
+        warning
+        for name, default, minimum, maximum in (
+            ("DARKTABLE_MCP_TIMEOUT", 30, 1, 3600),
+            ("DARKTABLE_MCP_SETTLE", 30, 0, 300),
+        )
+        if (warning := env_float(name, default, minimum, maximum)[1]) is not None
+    ]
