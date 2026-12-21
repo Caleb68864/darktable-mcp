@@ -12,9 +12,9 @@ _Reviewed 2026-12-14 against `main` at `84f2614` (58 tests pass, 5 integration t
 - To resume when Codex is allowed: `cd /home/caleb/Projects/darktable-mcp-wt-1214 && python3 /home/caleb/Projects/codex-luna/run_specs.py --repo $PWD --audit 5 --jobs 3` (spec 07 may need `--only 07` first to get its `.done`), re-run the suite, mark the draft PR ready, merge when CI is green, move rows to Done, remove the worktree.
 - StrataMD was dropped by the owner; nothing is open there.
 - Decided by agent (owner may revisit): `server.contact_sheet` keeps returning an image-of-an-error (reversible; switch to raising once a client is confirmed to surface MCP errors). I4 (`tools/linux/` scripts), I5 (vault path in CLAUDE.md) and the I2 version number stay with the owner.
-- Awaiting audit (in the WIP commit): H10, review items V1-V7 below, tool-coverage tests (T1), README/checklist/drift tests (D1).
+- 2026-12-21 blitz: PR #4 reviewed by hand (no Codex), 157 tests pass on 3.x locally and in CI; H10, V1-V7, T1, D1 are done. Next: further hardening (see new items H12+ below).
 
-## Review items found 2026-12-14 (fixed in the unaudited WIP commit)
+## Review items found 2026-12-14 (fixed; reviewed and merged 2026-12-21 via PR #4, spec 07 verified complete)
 - V1 `open_in_darkroom("")` / `copy_edit("")` matched the first library image silently; V2 `adjust` amount 1..10 unchecked; V3 `list_images`/`list_collection` limits unbounded; V4 `set_location` ranges unchecked; V5 `export_image` size unchecked; V6 empty tag/style names accepted; V7 `apply_recipe` reported ok when a step failed.
 - T1: 13 tools had no test that named them. D1: README was Windows-only, undocumented `overwrite`, no integration checklist.
 - Still open from the review (needs Lua/live work): `open_in_darkroom` and `copy_edit` pick the first of several same-named files without reporting the match count; `dtmcp.apply_recipe` leaves a nil hole for an unknown step kind (Python validates first, so unreachable today).
