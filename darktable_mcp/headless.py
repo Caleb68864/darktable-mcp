@@ -115,7 +115,7 @@ def render_proofs(
     """Render as-shot JPEG proofs for raw files in one folder, skipping existing proofs."""
     if not 16 <= size <= MAX_EDGE:
         raise ValueError(f"size must be between 16 and {MAX_EDGE} pixels")
-    source, destination = Path(folder), Path(out_dir)
+    source, destination = Path(folder).expanduser(), Path(out_dir).expanduser()
     if not source.is_dir():
         raise NotADirectoryError(f"source folder does not exist: {source}")
     destination.mkdir(parents=True, exist_ok=True)
@@ -162,7 +162,7 @@ def contact_sheet(
     label: bool = True,
 ) -> bytes:
     """Build a labeled JPEG grid, keeping input order and honoring EXIF orientation."""
-    paths = [Path(p) for p in images]
+    paths = [Path(p).expanduser() for p in images]
     if not paths:
         raise ValueError("at least one image is required")
     if len(paths) > MAX_SHEET_IMAGES:

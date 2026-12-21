@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import ast
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from darktable_mcp import server
 from darktable_mcp.bridge import DarktableNotRunning
+
+# Real paths: path-taking tools now refuse locations that do not exist.
+_DIR = Path(tempfile.mkdtemp(prefix="dtmcp_test_")).as_posix()
+_STYLE = f"{_DIR}/style.dtstyle"
+Path(_STYLE).write_text("<dtstyle/>", encoding="utf-8")
 
 
 @pytest.mark.parametrize("tool,args,expected_call", [
@@ -17,9 +23,9 @@ from darktable_mcp.bridge import DarktableNotRunning
     (server.delete_style, ("  Old  ",), ("delete_style", "Old")),
     (server.duplicate_image, (), ("duplicate_image",)),
     (server.get_selection, (), ("get_selection",)),
-    (server.import_images, ("/photos",), ("import_images", "/photos")),
-    (server.import_style, ("  /tmp/style.dtstyle  ",),
-     ("import_style", "/tmp/style.dtstyle")),
+    (server.import_images, (_DIR,), ("import_images", _DIR)),
+    (server.import_style, (f"  {_STYLE}  ",),
+     ("import_style", _STYLE)),
     (server.list_collection, (1200,), ("list_collection", 1000)),
     (server.set_color_label, ("RED", False, True),
      ("set_color_label", "red", False, True)),
@@ -49,8 +55,8 @@ def test_tool_bridge_call_success_and_lua_error(monkeypatch, tool, args, expecte
     (server.delete_style, ("old",)),
     (server.duplicate_image, ()),
     (server.get_selection, ()),
-    (server.import_images, ("/photos",)),
-    (server.import_style, ("/tmp/style.dtstyle",)),
+    (server.import_images, (_DIR,)),
+    (server.import_style, (_STYLE,)),
     (server.list_collection, ()),
     (server.set_color_label, ("red",)),
     (server.set_metadata, ("title", "A photo")),
@@ -102,3 +108,27 @@ def test_every_mcp_tool_name_appears_in_a_test_file():
     test_text = "\n".join(path.read_text(encoding="utf-8") for path in test_files)
     missing = sorted(name for name in tool_names if name not in test_text)
     assert not missing, f"MCP tools without a named test: {missing}"
+
+
+@pytest.mark.parametrize("tool,args", [
+    (server.import_images, ("/no/such/place",)),
+    (server.import_images, ("   ",)),
+    (server.import_style, ("/no/such/style.dtstyle",)),
+    (server.import_style, (_DIR,)),  # a directory is not a style file
+    (server.export_style, ("s", "/no/such/dir")),
+    (server.export_style, ("s", _STYLE)),  # a file is not a directory
+])
+def test_path_tools_reject_missing_paths_without_calling_darktable(monkeypatch, tool, args):
+    monkeypatch.setattr(server.bridge, "call", lambda *a: pytest.fail("must not reach darktable"))
+    result = tool(*args)
+    assert result["ok"] is False and result["error"] == "bad_path"
+
+
+def test_path_tools_expand_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    (tmp_path / "pics").mkdir()
+    calls = []
+    monkeypatch.setattr(server.bridge, "call", lambda *a: calls.append(a) or {})
+    assert server.import_images("~/pics")["ok"] is True
+    assert calls == [("import_images", str(tmp_path / "pics"))]
