@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import math
+import tempfile
+from pathlib import Path
 
 import pytest
 
 from darktable_mcp import server
+
+_STYLE_FILE = (Path(tempfile.mkdtemp(prefix="dtmcp_val_")) / "style.dtstyle").as_posix()
+Path(_STYLE_FILE).write_text("<dtstyle/>", encoding="utf-8")
 
 
 @pytest.mark.parametrize("tool,args", [
@@ -97,8 +102,8 @@ def test_add_tag_trims_name_before_bridge(monkeypatch):
     (server.apply_style, ("  matte ",), "apply_style"),
     (server.delete_style, ("  old ",), "delete_style"),
     (server.create_style_from_current, ("  new ",), "create_style_from_current"),
-    (server.export_style, ("  share ", "/tmp"), "export_style"),
-    (server.import_style, ("  /tmp/style.dtstyle ",), "import_style"),
+    (server.export_style, ("  share ", tempfile.gettempdir()), "export_style"),
+    (server.import_style, (f"  {_STYLE_FILE} ",), "import_style"),
 ])
 def test_style_and_tag_names_are_trimmed(monkeypatch, tool, args, expected_method):
     calls = []

@@ -66,6 +66,18 @@ def _validated_name(value: str) -> str | None:
     return stripped if 1 <= len(stripped) <= 255 else None
 
 
+def _local_path(value: str, kind: str) -> tuple[str | None, dict[str, Any] | None]:
+    """Expand `~` and require the path to exist (kind: 'file', 'dir' or 'any')."""
+    if not isinstance(value, str) or not value.strip():
+        return None, {"ok": False, "error": "bad_path", "message": "path must not be empty"}
+    path = Path(value.strip()).expanduser()
+    ok = {"file": path.is_file(), "dir": path.is_dir(), "any": path.exists()}[kind]
+    if not ok:
+        return None, {"ok": False, "error": "bad_path", "message": f"{kind if kind != 'any' else 'path'} does not exist: {path}",
+                      "hint": "Use an absolute path that exists on the machine running darktable."}
+    return str(path), None
+
+
 def _recipe_result(response: dict[str, Any]) -> dict[str, Any]:
     """Turn failed Lua recipe steps into an honest tool-level failure."""
     result = response.get("result")
@@ -221,9 +233,9 @@ def apply_style(name: str, all_selected: bool = False) -> dict[str, Any]:
 @mcp.tool()
 def import_style(path: str) -> dict[str, Any]:
     """Import a .dtstyle file (e.g. a downloaded style or LUT-based look pack) into darktable."""
-    path = _validated_name(path)
-    if path is None:
-        return {"ok": False, "error": "bad_name", "message": "path must contain 1 to 255 characters"}
+    path, error = _local_path(path, "file")
+    if error:
+        return error
     return _guard(lambda: bridge.call("import_style", path))
 
 
@@ -233,6 +245,9 @@ def export_style(name: str, directory: str) -> dict[str, Any]:
     name = _validated_name(name)
     if name is None:
         return {"ok": False, "error": "bad_name", "message": "name must contain 1 to 255 characters"}
+    directory, error = _local_path(directory, "dir")
+    if error:
+        return error
     return _guard(lambda: bridge.call("export_style", name, directory))
 
 
@@ -403,6 +418,9 @@ def duplicate_image() -> dict[str, Any]:
 @mcp.tool()
 def import_images(path: str) -> dict[str, Any]:
     """Import a photo file or a whole folder into the darktable library."""
+    path, error = _local_path(path, "any")
+    if error:
+        return error
     return _guard(lambda: bridge.call("import_images", path))
 
 
