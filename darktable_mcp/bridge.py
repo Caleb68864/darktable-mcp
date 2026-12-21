@@ -236,8 +236,28 @@ class Bridge:
 
     # -- low level ---------------------------------------------------------
 
+    def reset_helper(self) -> None:
+        """Forget that the Lua helper is loaded (e.g. after darktable restarted)."""
+        with self._lock:
+            self._helper_loaded = False
+
     def raw_lua(self, lua: str, timeout: float | None = None) -> Any:
-        """Execute a Lua string in the session; return the first tuple element (or None)."""
+        """Execute a Lua string in the session; return the first tuple element (or None).
+
+        Serialised with every other call; waiting for the lock counts against ``timeout``.
+        """
+        wait = timeout if timeout is not None else self._timeout
+        if not self._lock.acquire(timeout=wait):
+            raise DarktableTimeout(
+                f"another darktable call was still running after {wait:g}s.",
+                hint="Wait for the previous call to finish, then retry.",
+            )
+        try:
+            return self._raw_lua_locked(lua, timeout)
+        finally:
+            self._lock.release()
+
+    def _raw_lua_locked(self, lua: str, timeout: float | None = None) -> Any:
         cmd = [
             self._gdbus, "call", "--session",
             "--dest", config.DBUS_DEST,
@@ -347,10 +367,18 @@ class Bridge:
         Uses ``dtmcp._call`` so a Lua error inside the helper comes back as a structured
         ``{"error": ...}`` result instead of a raw DBus error.
         """
-        with self._lock:  # one gdbus conversation at a time; bootstrap state is shared
+        wait = timeout if timeout is not None else self._timeout
+        if not self._lock.acquire(timeout=wait):
+            raise DarktableTimeout(
+                f"another darktable call was still running after {wait:g}s.",
+                hint="Wait for the previous call to finish, then retry.",
+            )
+        try:  # one gdbus conversation at a time; bootstrap state is shared
             self.ensure_helper()
             arglist = ", ".join(_lua_literal(a) for a in (func, *args))
             result = self.raw_lua(f"return dtmcp._call({arglist})", timeout=timeout)
+        finally:
+            self._lock.release()
         if result is None or result == "":
             return None
         try:
@@ -378,7 +406,7 @@ class Bridge:
             "process_running": _process_running(),
         }
         try:
-            self._helper_loaded = False
+            self.reset_helper()
             status = self.call("status", timeout=10)
             info["darktable_running"] = True
             info["darktable"] = status

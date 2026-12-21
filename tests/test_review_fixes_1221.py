@@ -241,3 +241,147 @@ def test_lua_recipe_reports_failed_module_and_white_balance_steps(tmp_path):
 def test_lua_recipe_unknown_step_kind_is_a_failed_step_not_a_hole(tmp_path):
     out = _run_lua_recipe(tmp_path, "bogus|x|y;module|denoise|false", "none")
     assert out["steps"][0]["ok"] is False and out["steps"][1]["ok"] is True
+
+
+# --- 7 and 8: bools as numbers, non-text arguments ----------------------------------------
+
+@pytest.mark.parametrize("tool,kwargs", [
+    (server.open_in_darkroom, {"query": 5}),
+    (server.adjust, {"control": 1, "direction": "up"}),
+    (server.adjust, {"control": "brightness", "direction": None}),
+    (server.apply_look, {"look": 3}),
+    (server.copy_edit, {"from_query": ["x"]}),
+    (server.set_color_label, {"color": 4}),
+    (server.set_metadata, {"field": 1, "value": "v"}),
+    (server.export_image, {"path": 5}),
+    (server.export_image, {"path": "/tmp/x.jpg", "format": 3}),
+    (server.set_control, {"control": 9, "value": 1.0}),
+    (server.set_module, {"module": 9, "enabled": True}),
+    (server.set_white_balance, {"mode": 9}),
+    (server.apply_style, {"name": 5}),
+    (server.delete_style, {"name": 5}),
+    (server.export_style, {"name": 5, "directory": "/tmp"}),
+    (server.export_style, {"name": "n", "directory": 5}),
+    (server.add_tag, {"tag": 5}),
+    (server.remove_tag, {"tag": None}),
+    (server.create_style_from_current, {"name": 5}),
+    (server.import_images, {"path": 5}),
+    (server.import_style, {"path": 5}),
+    (server.open_in_darkroom, {"query": "x" * 5000}),
+    (server.set_location, {"latitude": True, "longitude": 0}),
+    (server.set_location, {"latitude": 0, "longitude": 0, "elevation": True}),
+    (server.set_control, {"control": "brightness", "value": True}),
+])
+def test_wrong_typed_arguments_give_bad_errors_not_exceptions(monkeypatch, tool, kwargs):
+    monkeypatch.setattr(server.bridge, "call", lambda *a, **k: pytest.fail("must not reach darktable"))
+    result = tool(**kwargs)
+    assert result["ok"] is False and result["error"].startswith(("bad_", "unknown_"))
+
+
+def test_contact_sheet_columns_reject_bool(tmp_path):
+    from PIL import Image
+
+    from darktable_mcp import headless
+
+    p = tmp_path / "a.jpg"
+    Image.new("RGB", (4, 4)).save(p)
+    with pytest.raises(ValueError, match="columns"):
+        headless.contact_sheet([p], columns=True)
+
+
+def test_decorated_tools_keep_their_mcp_schema():
+    import asyncio
+
+    tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
+    assert set(tools["adjust"].inputSchema["properties"]) == {"control", "direction", "amount"}
+    assert tools["export_image"].inputSchema["properties"]["overwrite"]["default"] is False
+
+
+# --- 10 and 12: Lua encoder objects, no-target mutations -----------------------------------
+
+def _lua_json(tmp_path, body, selection="{}"):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    lua = shutil.which("lua5.4") or shutil.which("lua")
+    if not lua:
+        pytest.skip("Lua interpreter is not installed")
+    helper = Path(bridge_mod.HELPER_PATH).as_posix()
+    script = tmp_path / "t.lua"
+    script.write_text(f'''
+local darkroom = {{}}
+local dtstub = {{
+  gui = {{ views = {{ darkroom = darkroom }}, current_view = function() return {{}} end,
+           selection = function() return {selection} end, action = function() return 0.5 end }},
+  control = {{ sleep = function() end }},
+  tags = {{ create = function() error("tag must not be created without a target") end,
+           find = function() return {{}} end }},
+  styles = {{}},
+  database = {{}},
+}}
+package.preload["darktable"] = function() return dtstub end
+dofile("{helper}")
+{body}
+''', encoding="utf-8")
+    out = subprocess.run([lua, str(script)], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def test_lua_empty_gps_and_exif_encode_as_objects(tmp_path):
+    out = _lua_json(tmp_path, 'io.write(dtmcp._encode({gps = dtmcp._object({}), exif = dtmcp._object({a = nil}), l = {}}))')
+    assert out == {"gps": {}, "exif": {}, "l": []}
+
+
+@pytest.mark.parametrize("call", [
+    'dtmcp.set_rating(3, false)',
+    'dtmcp.set_color_label("red", true, false)',
+    'dtmcp.add_tag("x", false)',
+    'dtmcp.remove_tag("x", false)',
+])
+def test_lua_mutations_without_a_target_report_an_error(tmp_path, call):
+    out = _lua_json(tmp_path, f"io.write({call})")
+    assert "no image" in out["error"]
+
+
+# --- 11: lock covers raw_lua, waiting honours the caller's timeout ------------------------
+
+def test_waiting_for_the_bridge_lock_honours_the_callers_timeout():
+    import threading
+
+    b = bridge_mod.Bridge(gdbus="gdbus", timeout=30)
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with b._lock:
+            held.set()
+            release.wait(5)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    held.wait(5)
+    try:
+        for call in (lambda: b.raw_lua("return 1", timeout=0.1), lambda: b.call("x", timeout=0.1)):
+            with pytest.raises(bridge_mod.DarktableTimeout, match="still running"):
+                call()
+    finally:
+        release.set()
+        t.join()
+
+
+def test_reset_helper_clears_flag_under_lock():
+    b = bridge_mod.Bridge(gdbus="gdbus")
+    b._helper_loaded = True
+    b.reset_helper()
+    assert b._helper_loaded is False
+
+
+def test_dt_status_goes_through_the_lock(monkeypatch):
+    owned = []
+    monkeypatch.setattr(server.bridge, "call", lambda *a, **k: {"version": "5"})
+    monkeypatch.setattr(server.bridge, "_raw_lua_locked",
+                        lambda lua, timeout=None: owned.append(server.bridge._lock._is_owned()) or "lighttable")
+    assert server.dt_status()["result"]["view"] == "lighttable"
+    assert owned == [True]

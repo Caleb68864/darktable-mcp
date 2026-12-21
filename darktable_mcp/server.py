@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import os
 import tempfile
 import time
@@ -61,8 +63,28 @@ def _guard(call) -> dict[str, Any]:
     return {"ok": True, "result": result}
 
 
+def _text_args(*names: str, limit: int = 4096):
+    """Decorator: reject non-string (or over-long) values for the named parameters with `bad_<name>`."""
+    def decorate(fn):
+        signature = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            bound = signature.bind_partial(*args, **kwargs)
+            for name in names:
+                if name in bound.arguments:
+                    error = _bad_text(bound.arguments[name], name, limit)
+                    if error:
+                        return error
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorate
+
+
 def _validated_name(value: str) -> str | None:
     """Return a trimmed, valid external name/path, or None when it is unusable."""
+    if not isinstance(value, str):
+        return None
     stripped = value.strip()
     return stripped if 1 <= len(stripped) <= 255 else None
 
@@ -140,6 +162,7 @@ def list_images(filter: str = "", limit: int = 50) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("query")
 def open_in_darkroom(query: str) -> dict[str, Any]:
     """Open the first photo whose filename contains `query` in the darkroom so edits are visible."""
     if not query.strip():
@@ -154,6 +177,7 @@ def get_current_image() -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("control", "direction")
 def adjust(control: str, direction: str, amount: int = 3) -> dict[str, Any]:
     """Nudge a control on the current photo and watch it change live.
 
@@ -184,6 +208,7 @@ def list_looks() -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("look")
 def apply_look(look: str) -> dict[str, Any]:
     """Apply a one-word semantic look to the current photo by nudging several controls together.
 
@@ -270,6 +295,7 @@ def list_styles() -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("name")
 def apply_style(name: str, all_selected: bool = False) -> dict[str, Any]:
     """Apply a saved style to the current darkroom photo (or the whole lighttable selection)."""
     name = _validated_name(name)
@@ -279,6 +305,7 @@ def apply_style(name: str, all_selected: bool = False) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("path")
 def import_style(path: str) -> dict[str, Any]:
     """Import a .dtstyle file (e.g. a downloaded style or LUT-based look pack) into darktable."""
     path, error = _local_path(path, "file")
@@ -288,6 +315,7 @@ def import_style(path: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("name", "directory")
 def export_style(name: str, directory: str) -> dict[str, Any]:
     """Export a saved style to a .dtstyle file in `directory` (to share or back up)."""
     name = _validated_name(name)
@@ -300,6 +328,7 @@ def export_style(name: str, directory: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("name")
 def delete_style(name: str) -> dict[str, Any]:
     """Delete a saved style by name."""
     name = _validated_name(name)
@@ -309,6 +338,7 @@ def delete_style(name: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("from_query")
 def copy_edit(from_query: str, all_selected: bool = False) -> dict[str, Any]:
     """Copy the full edit from one photo onto the current photo (or the whole selection).
 
@@ -320,6 +350,7 @@ def copy_edit(from_query: str, all_selected: bool = False) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("name")
 def create_style_from_current(name: str, description: str = "") -> dict[str, Any]:
     """Save the current photo's edit as a reusable named style."""
     name = _validated_name(name)
@@ -383,6 +414,7 @@ def set_rating(rating: int, all_selected: bool = False) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("color")
 def set_color_label(color: str, on: bool = True, all_selected: bool = False) -> dict[str, Any]:
     """Toggle a color label (red/yellow/green/blue/purple) on the current photo (or selection)."""
     if color.lower() not in controls.COLOR_LABELS:
@@ -397,6 +429,7 @@ def get_labels() -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("tag")
 def add_tag(tag: str, all_selected: bool = False) -> dict[str, Any]:
     """Attach a tag (keyword) to the current photo, creating the tag if needed.
 
@@ -409,6 +442,7 @@ def add_tag(tag: str, all_selected: bool = False) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("tag")
 def remove_tag(tag: str, all_selected: bool = False) -> dict[str, Any]:
     """Detach a tag from the current photo (or the whole lighttable selection)."""
     tag = _validated_name(tag)
@@ -424,6 +458,7 @@ def get_tags() -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("field")
 def set_metadata(field: str, value: str) -> dict[str, Any]:
     """Set a metadata field (title/creator/publisher/rights/description) on the current photo."""
     if field.lower() not in controls.METADATA_FIELDS:
@@ -444,7 +479,8 @@ def get_metadata() -> dict[str, Any]:
 def set_location(latitude: float, longitude: float, elevation: float | None = None) -> dict[str, Any]:
     """Geotag the current photo with GPS latitude/longitude (and optional elevation in metres)."""
     values = (latitude, longitude) if elevation is None else (latitude, longitude, elevation)
-    if (not all(isinstance(value, (int, float)) and controls.math.isfinite(value) for value in values)
+    if (not all(isinstance(value, (int, float)) and not isinstance(value, bool) and controls.math.isfinite(value)
+                for value in values)
             or not -90 <= latitude <= 90 or not -180 <= longitude <= 180):
         return {"ok": False, "error": "bad_location", "message": "location must use finite coordinates in valid ranges"}
     return _guard(lambda: bridge.call("set_location", latitude, longitude, elevation))
@@ -475,6 +511,7 @@ def duplicate_image() -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("path")
 def import_images(path: str) -> dict[str, Any]:
     """Import a photo file or a whole folder into the darktable library."""
     path, error = _local_path(path, "any")
@@ -484,6 +521,7 @@ def import_images(path: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("path", "format")
 def export_image(path: str, format: str = "jpeg", max_size: int = 0,
                  overwrite: bool = False) -> dict[str, Any]:
     """Export the current photo (with its edits) to a real file.
@@ -548,7 +586,7 @@ def restart_darktable(confirm: bool = False) -> dict[str, Any]:
 
         step = time.monotonic()
         # A relaunched GUI has no copy of the prior session's Lua helper.
-        bridge._helper_loaded = False
+        bridge.reset_helper()
         bridge_module._launch_darktable()
         launch_at = time.monotonic()
         while time.monotonic() - launch_at < 90:
@@ -564,7 +602,7 @@ def restart_darktable(confirm: bool = False) -> dict[str, Any]:
 
         step = time.monotonic()
         time.sleep(config.settle_seconds())
-        bridge._helper_loaded = False
+        bridge.reset_helper()
         timings["settle_seconds"] = round(time.monotonic() - step, 3)
         timings["total_seconds"] = round(time.monotonic() - started, 3)
         return {"ok": True, "result": {"restarted": True, "removed_locks": removed, "timings": timings}}
@@ -575,6 +613,7 @@ def restart_darktable(confirm: bool = False) -> dict[str, Any]:
 # ---- WP-A: Exact controls, recipes, honest results ----
 
 @mcp.tool()
+@_text_args("control")
 def set_control(control: str, value: float) -> dict[str, Any]:
     """Set an exact slider value in real units, then return its readback."""
     name = control.lower()
@@ -582,6 +621,8 @@ def set_control(control: str, value: float) -> dict[str, Any]:
         return {"ok": False, "error": "unknown_control",
                 "message": f"'{control}' is not a known control. Valid: {sorted(controls.CONTROLS)}"}
     try:
+        if isinstance(value, bool):
+            raise ValueError("bool is not a number")
         number = float(value)
     except (TypeError, ValueError):
         return {"ok": False, "error": "bad_value", "message": "value must be a finite number"}
@@ -603,6 +644,7 @@ def set_control(control: str, value: float) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("module")
 def set_module(module: str, enabled: bool) -> dict[str, Any]:
     """Enable or disable a named darktable processing module."""
     name = module.lower()
@@ -615,6 +657,7 @@ def set_module(module: str, enabled: bool) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_text_args("mode")
 def set_white_balance(mode: str) -> dict[str, Any]:
     """Choose the camera's as-shot white balance or darktable's camera reference preset."""
     name = mode.lower()
