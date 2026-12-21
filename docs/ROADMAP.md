@@ -16,6 +16,7 @@ _Reviewed 2026-12-14 against `main` at `84f2614` (58 tests pass, 5 integration t
 
 ## Fixed in 2026-12-21 blitz (H12)
 - H12: `render_proofs` size and `render` max_size bounded (16..16384); `contact_sheet` capped at 500 images and 30 columns; lone surrogates in tool text give a clear error instead of a UnicodeEncodeError; missing-gdbus hint names the Linux package. - H13: `import_images`/`import_style`/`export_style` expand `~` and refuse missing paths with `bad_path` before calling darktable; `render_proofs` and `contact_sheet` expand `~`.
+- H14: tool arguments no longer rely on the MCP schema alone: non-int/bool limits, ratings, sizes, over-long or empty text and queries return `bad_*` errors (out-of-range limits and preview sizes still clamp, as before). Tests of PRs #5/#6 verified to fail on the pre-fix source; the contact-sheet column test was strengthened.
 - Still open: `list_images` etc. rely on MCP schema for non-int limits.
 
 ## Review items found 2026-12-14 (fixed; reviewed and merged 2026-12-21 via PR #4, spec 07 verified complete)
