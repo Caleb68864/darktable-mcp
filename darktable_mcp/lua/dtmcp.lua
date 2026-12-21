@@ -29,6 +29,7 @@ local function encode(v)
   elseif t == "table" then
     local n = 0
     for _ in pairs(v) do n = n + 1 end
+    if n == 0 and getmetatable(v) == dtmcp._OBJECT then return "{}" end
     if n == #v then                          -- array
       local parts = {}
       for i = 1, #v do parts[i] = encode(v[i]) end
@@ -44,6 +45,10 @@ local function encode(v)
 end
 
 dtmcp._encode = encode
+
+-- An empty Lua table is ambiguous; wrap with dtmcp._object() to encode it as {} rather than [].
+dtmcp._OBJECT = dtmcp._OBJECT or {}
+function dtmcp._object(t) return setmetatable(t or {}, dtmcp._OBJECT) end
 
 -- Wait until the darkroom is active and its pixelpipe is ready (a slider reads a real number,
 -- not nan). Breaks as soon as ready, so it adds negligible latency when already warm. This is the
@@ -275,12 +280,31 @@ function dtmcp.apply_recipe(steps, reset)
     elseif kind == "module" then
       local id = MODULES[name]
       local enabled = val == "true"
-      dt.gui.action("iop/" .. id, 0, "enable", enabled and "on" or "off", 1)
-      result = { ok = true, path = "iop/" .. id, readback = enabled }
+      if not id then
+        result = { ok = false, error = "unknown module: " .. tostring(name) }
+      else
+        local okc, errc = pcall(dt.gui.action, "iop/" .. id, 0, "enable", enabled and "on" or "off", 1)
+        if okc then
+          result = { ok = true, path = "iop/" .. id, readback = enabled }
+        else
+          result = { ok = false, path = "iop/" .. id, error = tostring(errc) }
+        end
+      end
     elseif kind == "white_balance" then
-      local path = "iop/temperature/settings/" .. WHITE_BALANCE[name]
-      dt.gui.action(path, 0, "", "on", 1)
-      result = { ok = true, path = path, readback = name }
+      local preset = WHITE_BALANCE[name]
+      if not preset then
+        result = { ok = false, error = "unknown white balance mode: " .. tostring(name) }
+      else
+        local path = "iop/temperature/settings/" .. preset
+        local okc, errc = pcall(dt.gui.action, path, 0, "", "on", 1)
+        if okc then
+          result = { ok = true, path = path, readback = name }
+        else
+          result = { ok = false, path = path, error = tostring(errc) }
+        end
+      end
+    else
+      result = { ok = false, error = "unknown step kind: " .. tostring(kind) }
     end
     results[#results + 1] = result
     dt.control.sleep(400)
@@ -443,6 +467,7 @@ function dtmcp.set_rating(rating, all_selected)
     return encode({ error = "rating must be -1 (reject) to 5" })
   end
   local imgs = targets(all_selected)
+  if #imgs == 0 then return encode({ error = "no image open in the darkroom or selected" }) end
   for _, img in ipairs(imgs) do img.rating = rating end
   return encode({ rating = rating, count = #imgs })
 end
@@ -453,6 +478,7 @@ function dtmcp.set_color_label(color, on, all_selected)
     return encode({ error = "color must be red/yellow/green/blue/purple" })
   end
   local imgs = targets(all_selected)
+  if #imgs == 0 then return encode({ error = "no image open in the darkroom or selected" }) end
   for _, img in ipairs(imgs) do img[color] = (on and true or false) end
   return encode({ color = color, on = (on and true or false), count = #imgs })
 end
@@ -467,8 +493,9 @@ end
 
 function dtmcp.add_tag(tag, all_selected)
   if not tag or tag == "" then return encode({ error = "tag name required" }) end
-  local t = dt.tags.create(tag)
   local imgs = targets(all_selected)
+  if #imgs == 0 then return encode({ error = "no image open in the darkroom or selected" }) end
+  local t = dt.tags.create(tag)
   for _, img in ipairs(imgs) do img:attach_tag(t) end
   return encode({ tag = tag, attached = #imgs })
 end
@@ -477,6 +504,7 @@ function dtmcp.remove_tag(tag, all_selected)
   local t = dt.tags.find(tag)
   if not t then return encode({ error = "tag not found: " .. tostring(tag) }) end
   local imgs = targets(all_selected)
+  if #imgs == 0 then return encode({ error = "no image open in the darkroom or selected" }) end
   for _, img in ipairs(imgs) do img:detach_tag(t) end
   return encode({ tag = tag, detached = #imgs })
 end
@@ -509,12 +537,12 @@ function dtmcp.get_metadata()
     filename = img.filename,
     title = img.title, creator = img.creator, publisher = img.publisher,
     rights = img.rights, description = img.description,
-    exif = {
+    exif = dtmcp._object({
       maker = img.exif_maker, model = img.exif_model, lens = img.exif_lens,
       iso = img.exif_iso, aperture = img.exif_aperture, exposure = img.exif_exposure,
       focal_length = img.exif_focal_length, datetime = img.exif_datetime_taken,
-    },
-    gps = { latitude = img.latitude, longitude = img.longitude, elevation = img.elevation },
+    }),
+    gps = dtmcp._object({ latitude = img.latitude, longitude = img.longitude, elevation = img.elevation }),
   })
 end
 

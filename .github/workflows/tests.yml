@@ -24,8 +24,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install Lua (used by the Lua-escaping round-trip test)
-        run: sudo apt-get update && sudo apt-get install -y lua5.4
+      - name: Install Lua, gdbus and a D-Bus session (used by the escaping round-trip tests)
+        run: sudo apt-get update && sudo apt-get install -y lua5.4 libglib2.0-bin dbus python3-gi gir1.2-glib-2.0
       - name: Install
         run: pip install -e ".[dev]"
       - name: Test (offline; integration tests need a live darktable)

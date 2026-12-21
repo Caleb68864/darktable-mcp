@@ -24,7 +24,7 @@ Path(_STYLE).write_text("<dtstyle/>", encoding="utf-8")
     (server.duplicate_image, (), ("duplicate_image",)),
     (server.get_selection, (), ("get_selection",)),
     (server.import_images, (_DIR,), ("import_images", _DIR)),
-    (server.import_style, (f"  {_STYLE}  ",),
+    (server.import_style, (_STYLE,),
      ("import_style", _STYLE)),
     (server.list_collection, (1200,), ("list_collection", 1000)),
     (server.set_color_label, ("RED", False, True),

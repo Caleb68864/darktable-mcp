@@ -167,7 +167,9 @@ def contact_sheet(
         raise ValueError("at least one image is required")
     if len(paths) > MAX_SHEET_IMAGES:
         raise ValueError(f"too many images for one contact sheet ({len(paths)}); the limit is {MAX_SHEET_IMAGES}")
-    columns = min(len(paths), max(1, min(int(columns), 30)))
+    if isinstance(columns, bool) or not isinstance(columns, int):
+        raise ValueError("columns must be an integer")
+    columns = min(len(paths), max(1, min(columns, 30)))
     max_size = max(1, int(max_size))
     tile = max(1, min(320, max_size // columns))
     label_h = 24 if label else 0

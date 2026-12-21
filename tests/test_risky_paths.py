@@ -34,6 +34,7 @@ def test_stop_escalates_to_sigkill_after_grace_period(monkeypatch):
     monkeypatch.setattr(bridge_mod, "_process_ids", lambda: [7])
     monkeypatch.setattr(bridge_mod.os, "kill", lambda pid, sig: sent.append(sig))
     monkeypatch.setattr(bridge_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(bridge_mod, "KILL_WAIT_SECONDS", 0)
     bridge_mod._stop_darktable(timeout=0)
     assert sent == [signal.SIGTERM, signal.SIGKILL]
 
@@ -47,6 +48,7 @@ def test_stop_ignores_a_process_that_already_vanished(monkeypatch):
     monkeypatch.setattr(bridge_mod, "_process_ids", lambda: [9])
     monkeypatch.setattr(bridge_mod.os, "kill", gone)
     monkeypatch.setattr(bridge_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(bridge_mod, "KILL_WAIT_SECONDS", 0)
     bridge_mod._stop_darktable(timeout=0)  # must not raise
 
 

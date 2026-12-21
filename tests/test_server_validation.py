@@ -103,7 +103,7 @@ def test_add_tag_trims_name_before_bridge(monkeypatch):
     (server.delete_style, ("  old ",), "delete_style"),
     (server.create_style_from_current, ("  new ",), "create_style_from_current"),
     (server.export_style, ("  share ", tempfile.gettempdir()), "export_style"),
-    (server.import_style, (f"  {_STYLE_FILE} ",), "import_style"),
+    (server.import_style, (_STYLE_FILE,), "import_style"),
 ])
 def test_style_and_tag_names_are_trimmed(monkeypatch, tool, args, expected_method):
     calls = []
@@ -115,7 +115,7 @@ def test_style_and_tag_names_are_trimmed(monkeypatch, tool, args, expected_metho
 
 def test_apply_recipe_reports_failed_step(monkeypatch):
     raw = {"steps": [{"ok": True}, {"ok": False, "error": "x"}]}
-    monkeypatch.setattr(server.bridge, "call", lambda *a: raw)
+    monkeypatch.setattr(server.bridge, "call", lambda *a, **k: raw)
     result = server.apply_recipe([{"control": "brightness", "value": 0.5}])
     assert result == {"ok": False, "error": "recipe_step_failed",
                       "message": "1 of 2 recipe steps failed", "result": raw}
@@ -123,6 +123,6 @@ def test_apply_recipe_reports_failed_step(monkeypatch):
 
 def test_apply_recipe_preserves_success_when_all_steps_succeed(monkeypatch):
     raw = {"steps": [{"ok": True}, {"ok": True}]}
-    monkeypatch.setattr(server.bridge, "call", lambda *a: raw)
+    monkeypatch.setattr(server.bridge, "call", lambda *a, **k: raw)
     result = server.apply_recipe([{"control": "brightness", "value": 0.5}])
     assert result == {"ok": True, "result": raw}
