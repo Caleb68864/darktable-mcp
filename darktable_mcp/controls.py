@@ -267,12 +267,21 @@ before placing anything, and again afterwards to confirm it landed.
     covers everything above the line. `rotation` 270 covers the foreground instead.
   - Brighten a face or subject: an ellipse over it with a generous `feather` (0.05-0.1) so the edge
     does not show. Hard edges (feather near 0) are almost never what you want.
-  - Irregular area: a `polygon` of 4-12 points traced around it.
-  - A module carries one mask. A second `add_mask` on the same module adds shapes to it
+  - Irregular area: a `polygon` of 4-12 points traced around it. Straight edges suit buildings and
+    horizons; add `"smooth": true` for a curve through the points, which suits people, animals,
+    hair, clouds and anything rounded (put a point at every bend, and a few on long stretches).
+  - A module instance carries one mask. A second `add_mask` on the same instance adds shapes to it
     (`"combine": "difference"` cuts a shape out); `replace=true` starts over.
-  - A masked module is still one module: to brighten the subject AND darken the sky you need two
-    different modules (e.g. `exposure` for one, `shadows_highlights` or `color_balance` for the
-    other).
+  - Two local jobs with the same module ("brighten the face AND darken the sky"): make a second
+    instance. `set_control("exposure", 0.5)`, `add_mask("exposure", [face])`, then
+    `add_module_instance("exposure", settings={"exposure": -0.7})` returns `instance: 1`, and
+    `add_mask("exposure", [sky], instance=1)` masks that one. Every mask and blend tool
+    (`add_mask`, `add_parametric_mask`, `set_blend`, `clear_mask`) takes `instance=` (0 is the module
+    itself) and so does `set_control` (`set_control("exposure", -1.0, instance=1)`). The new instance
+    starts as a copy of the first one with no mask, so mask it right away or it affects the whole
+    photo. `list_masks` shows each instance; `remove_module_instance` switches one off. `adjust`,
+    `apply_look` and recipes know only one instance of a module, so finish those before adding
+    instances. Instances run one after the other, so where two masks overlap both effects apply.
 - `retouch(spots)` removes small defects. Use `heal` for skin, sky and dust (it matches tone);
   `clone` when an exact copy is needed. Radius slightly larger than the defect. Give
   `source_x`/`source_y` in a clean area of similar texture nearby; the default is just beside the
