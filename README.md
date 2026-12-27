@@ -42,6 +42,9 @@ checking its own `get_preview` along the way.
 - **Live, conversational editing.** Claude nudges exposure, white balance, contrast, saturation,
   vibrance, shadows, highlights and more on the photo open in your darkroom — you see every change
   land in real time.
+- **Crop and straighten.** `crop` takes a box (or an aspect ratio such as `4:5`) as fractions of the
+  photo; `straighten` levels a tilted horizon and trims the empty corners. Both are previewed and
+  verified, and existing masks stay on the same picture content.
 - **Semantic "looks."** One-word vibes like `moody`, `cinematic`, `golden`, `vivid`, or `faded`
   move several controls together for a coherent starting point, then Claude fine-tunes to taste.
 - **See-the-result preview.** `get_preview` renders the current edit to an actual image Claude can
@@ -52,9 +55,10 @@ checking its own `get_preview` along the way.
   from the live pipeline, so Claude has a rich palette of looks to reach for.
 - **Full library organizing.** Star ratings, color labels, keyword tags, metadata
   (title/creator/…), read-only EXIF, and GPS geotagging.
-- **Local edits.** Drawn masks (circle, ellipse, polygon, gradient) restrict any module to part
-  of the photo — brighten a face, darken a sky — and `retouch` heals or clones away blemishes and
-  dust spots.
+- **Local edits.** Drawn masks (circle, ellipse, polygon — straight or smooth — and gradient)
+  restrict any module to part of the photo, and a module can be given extra instances, each with its
+  own mask: brighten a face *and* darken a sky with two exposure instances. `retouch` heals or clones
+  away blemishes and dust spots.
 - **Batch over a selection.** Most organizing tools and `apply_style` accept `all_selected=true`
   to act on the entire lighttable selection at once. `copy_edit` clones one good edit onto a burst.
 - **Real exports.** Write the edited photo out to a genuine JPEG / PNG / TIFF at full or capped
@@ -228,7 +232,7 @@ right controls.
 
 ## Tools reference
 
-The server exposes **42 tools**. All editing/organizing tools act on the photo currently open in
+The server exposes **58 tools**. All editing/organizing tools act on the photo currently open in
 the darkroom by default; those noted below accept `all_selected=true` to act on the entire
 lighttable selection instead.
 
@@ -238,11 +242,13 @@ lighttable selection instead.
 |---|---|---|
 | `open_in_darkroom` | `query=""`, `image_id=None`, `folder=""` | Open a photo in the darkroom, so edits are visible. `query` is a filename substring; when several library photos match, the first opens and the result reports `match_count` and `other_candidates` (id, filename, folder, version). Pass `image_id` (exact; needed for virtual copies) and/or `folder` to choose. |
 | `get_current_image` | — | Report which photo is open in the darkroom (the one edits apply to): id, folder, rating, raw?, size, edited?, key EXIF. |
-| `adjust` | `control`, `direction`, `amount=3` | Nudge one control and watch it change live. `control`: brightness/exposure, warmth/temperature, tint, contrast, saturation, vibrance, shadows, highlights, filmic_contrast, whites, blacks. `direction`: up/down. `amount`: 1 (tiny) – 10 (large). |
+| `adjust` | `control`, `direction`, `amount=3` | Nudge one control and watch it change live. `control`: any name from the controls table below (brightness/exposure, warmth, tint, contrast, saturation, vibrance, shadows, highlights, local_contrast, sharpen, dehaze, vignette, grain, chroma, …). `direction`: up/down. `amount`: 1 (tiny) – 10 (large). |
 | `reset_current` | — | Discard all edits on the current photo and start over. (Re-applies darktable's scene-referred defaults, incl. color calibration — not the camera's as-shot look.) |
-| `set_control` | `control`, `value` | Set an **exact** value in real units (e.g. `exposure` 1.2 EV, `shadows` 10). Returns the readback (exposure converted to EV). Prefer this over `adjust` for repeatable edits. |
-| `set_module` | `module`, `enabled` | Turn a module on/off: `denoise`, `color_calibration`, `shadows_highlights`, `color_balance`, `sigmoid`, `filmic`, `exposure`. |
+| `set_control` | `control`, `value` | Set an **exact** value in real units (e.g. `exposure` 1.2 EV, `shadows` 10). Returns the value darktable applied (real units; `clamped: true` if it was past the slider's limit). Prefer this over `adjust` for repeatable edits. |
+| `set_module` | `module`, `enabled` | Turn a module on/off: `denoise`, `color_calibration`, `shadows_highlights`, `color_balance`, `sigmoid`, `filmic`, `exposure`, `local_contrast`, `sharpen`, `dehaze`, `vignette`, `grain`, `agx`. |
 | `set_white_balance` | `mode` | `as_shot` (the camera's WB) or `camera_reference` (D65). |
+| `crop` | `left`, `top`, `right`, `bottom`, `aspect=None` | Crop to a box given as fractions of the whole (uncropped) photo as displayed; `crop(0, 0, 1, 1)` removes the crop. `aspect` (`"3:2"`, `"4:5"`, `"1:1"`, `"16:9"`, `"original"`) picks the largest centred box of that shape inside the given box. Reports the final box, pixel size and aspect. |
+| `straighten` | `degrees`, `crop_to_fit=true` | Rotate by -10 to 10 degrees (positive = counter-clockwise on screen) to level a horizon; `crop_to_fit` trims the empty corners at the photo's own aspect ratio. `0` removes it. |
 | `apply_recipe` | `recipe`, `reset=true` | Apply a named recipe (`night_lights`, `indoor_gym`) or a list of steps `{"control","value"}` / `{"module","enabled"}` / `{"white_balance"}`. Steps are spaced ~400 ms apart. |
 | `list_recipes` | — | Names of the built-in recipes. |
 
@@ -268,6 +274,8 @@ darktable otherwise leaves WB at D65 and the frame goes orange).
 | `export_style` | `name`, `directory` | Export a saved style to a `.dtstyle` file to share or back up. |
 | `delete_style` | `name` | Delete a saved style by name. |
 | `copy_edit` | `from_query`, `all_selected=false`, `from_image_id=None`, `from_folder=""` | Copy the full edit from one photo (matched by filename substring) onto the current photo or the whole selection. If several photos match, nothing is changed and the `ambiguous_source` error lists `candidates`; repeat with `from_image_id` or `from_folder`. |
+| `get_edit` | `image_id=None` | Read-only: list the modules in a photo's active edit (the open photo, or any library photo by id): internal and friendly name, instance, enabled, drawn or parametric mask, whether darktable applied it automatically, whether it is technical plumbing, plus `history_end`. Shows what an edit consists of before `copy_modules`. |
+| `copy_modules` | `from_query`, `modules`, `all_selected=false`, `include_masks=true`, `from_image_id=None`, `from_folder=""`, `allow_technical=false` | Copy only the named modules (latest settings, blend settings, and the drawn shapes they use) from one photo onto the open photo or the whole selection, leaving the target's other modules alone: "copy the colour grade, not the crop or retouch". Colliding mask ids are renumbered; differing size or orientation warns. Plumbing modules (`rawprepare`, `demosaic`, `colorin`, `colorout`, `gamma`, `finalscale`) need `allow_technical`; extra module instances are refused. A batch is checked completely before anything is applied and reports each photo. |
 
 ### Preview
 
@@ -287,12 +295,27 @@ accounted for. To place shapes accurately: `get_preview(grid=true)`, zoom into s
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `add_mask` | `module`, `shapes`, `invert=false`, `replace=false` | Limit a module (e.g. `exposure`, `color_balance`) to drawn shapes: `circle`, `ellipse`, `polygon` or `gradient`, each with optional `feather`, `opacity` and `combine`. The module must already be part of the edit. |
-| `clear_mask` | `module`, `kind="all"` | Remove a module's mask: `kind` `all` (default), `drawn` or `parametric`. `clear_mask("retouch")` removes every retouch spot. |
-| `list_masks` | — | List modules that carry masks, retouch spots or a changed opacity/blend mode: shape positions, blend settings and tone/colour ranges. |
+| `add_mask` | `module`, `shapes`, `invert=false`, `replace=false`, `instance=0` | Limit a module (e.g. `exposure`, `color_balance`) to drawn shapes: `circle`, `ellipse`, `polygon` (`"smooth": true` makes it a closed curve through the points, like darktable's path tool) or `gradient`, each with optional `feather`, `opacity` and `combine`. The module must already be part of the edit. `instance` picks an extra instance of the module (see `add_module_instance`). |
+| `add_module_instance` | `module`, `name=""`, `settings=null` | Add a second (third, …) instance of a module that is already in the edit, so one module can do two local jobs. It starts as a copy of the first instance, switched on, with no mask and opacity 100, and returns its `instance` number (1, 2, …), which every mask and blend tool and `set_control` take as `instance=`. `settings` overrides parameters of the copy: for `exposure`, `{"exposure": EV, "black": level}`. Not for modules darktable runs once (white balance, colour profiles, crop, orientation, …), modules without blending, or `retouch`. At most 9 instance numbers per module. |
+| `remove_module_instance` | `module`, `instance` | Switch an extra instance off (history cannot be deleted through the sidecar, so it stays, disabled, and keeps its number). |
+| `clear_mask` | `module`, `kind="all"`, `instance=0` | Remove a module's mask: `kind` `all` (default), `drawn` or `parametric`. `clear_mask("retouch")` removes every retouch spot. |
+| `list_masks` | — | List modules that carry masks, retouch spots or a changed opacity/blend mode, and every extra instance (with its `instance` number and `name`): shape positions (a polygon reports `smooth`), blend settings and tone/colour ranges. |
 | `retouch` | `spots`, `replace=false` | Remove blemishes, dust and distractions: each spot is a circle/ellipse/polygon with `mode` `heal` (default), `clone`, `blur` or `fill`, and an optional `source_x`/`source_y`. |
-| `set_blend` | `module`, `opacity`, `blend_mode`, `mask_feather`, `mask_blur`, `mask_contrast`, `mask_brightness` | Change how a module is mixed in: opacity 0-100 %, a blend mode (`normal`, `multiply`, `screen`, `overlay`, `softlight`, `hardlight`, `lighten`, `darken`, `difference`, `average`, `addition`, `subtract`; scene-referred modules offer only `normal`, `multiply`, `difference`, `average`, `addition`, `subtract`), and, for a module with a mask, feather/blur/contrast/brightness of the mask edge. Only the arguments given change. |
-| `add_parametric_mask` | `module`, `channel`, `low`, `high`, `soft`, `invert=false`, `replace=false` | Limit a module to a tone or colour range of its own input: `channel` `luminance` (0-100), `hue` (colour wheel 0-360, `low` > `high` wraps through red) or `chroma` (0-100; hue and chroma for scene-referred RGB modules). Combines with a drawn mask (both must apply) and with other channels. |
+| `set_blend` | `module`, `opacity`, `blend_mode`, `mask_feather`, `mask_blur`, `mask_contrast`, `mask_brightness`, `instance=0` | Change how a module is mixed in: opacity 0-100 %, a blend mode (`normal`, `multiply`, `screen`, `overlay`, `softlight`, `hardlight`, `lighten`, `darken`, `difference`, `average`, `addition`, `subtract`; scene-referred modules offer only `normal`, `multiply`, `difference`, `average`, `addition`, `subtract`), and, for a module with a mask, feather/blur/contrast/brightness of the mask edge. Only the arguments given change. |
+| `add_parametric_mask` | `module`, `channel`, `low`, `high`, `soft`, `invert=false`, `replace=false`, `instance=0` | Limit a module to a tone or colour range of its own input: `channel` `luminance` (0-100), `hue` (colour wheel 0-360, `low` > `high` wraps through red) or `chroma` (0-100; hue and chroma for scene-referred RGB modules). Combines with a drawn mask (both must apply) and with other channels. |
+
+**Module instances.** darktable stores an extra instance as a history entry whose `multi_priority` is its
+number (0 is the module itself) and lists it in the sidecar's `darktable:iop_order_list` (the pipeline
+order as `module,instance,…`); an entry whose instance is missing from that list is ignored, so the list
+is always written out in full with the new instance right after the last one. This was derived from
+darktable 5.6.0's source and what darktable itself writes after "duplicate instance", and checked by
+rendering (jpg and raw): a +1 EV exposure with a second instance at -1 EV masked to a circle renders the
+circle like the unedited photo and everything else at +1 EV; without the order list the second instance
+is silently dropped. Instances can be masked, blended and edited independently. Their sliders are set
+with `set_control(..., instance=N)` through darktable's action system (which numbers instances by pipeline
+position; the server works that out from the sidecar), and `add_module_instance` can set exposure directly.
+`adjust`, `apply_look` and recipes act on a single instance, the one darktable last used, so do those
+before adding instances.
 
 darktable's Lua API cannot draw shapes, so these tools edit a copy of the photo's XMP sidecar and
 load it back into the live session (one undo step in darktable). This needs darktable's "write
@@ -372,11 +395,61 @@ Friendly names you can ask Claude to `adjust`, and the darktable module/slider e
 | `filmic_contrast` | `iop/filmicrgb/contrast` |
 | `whites` | `iop/filmicrgb/white relative exposure` |
 | `blacks` | `iop/filmicrgb/black relative exposure` |
+| `global_vibrance` | `iop/colorbalancergb/global vibrance` |
+| `sigmoid_contrast` | `iop/sigmoid/contrast` |
+| `local_contrast` | `iop/bilat/detail` |
+| `sharpen` | `iop/sharpen/amount` |
+| `sharpen_radius` | `iop/sharpen/radius` |
+| `dehaze` | `iop/hazeremoval/strength` |
+| `vignette` | `iop/vignette/brightness` |
+| `vignette_start` | `iop/vignette/fall-off start` |
+| `vignette_falloff` | `iop/vignette/fall-off radius` |
+| `grain` | `iop/grain/strength` |
+| `grain_size` | `iop/grain/coarseness` |
+| `denoise_strength` | `iop/denoiseprofile/strength` |
+| `ca_strength` | `iop/cacorrectrgb/strength` |
+| `highlight_clip` | `iop/highlights/clipping threshold` |
+| `agx_contrast` | `iop/agx/curve/contrast` |
+| `agx_slope` | `iop/agx/look/slope` |
+| `agx_lift` | `iop/agx/look/lift` |
+| `agx_brightness` | `iop/agx/look/brightness` |
+| `agx_saturation` | `iop/agx/look/saturation` |
+| `agx_white` | `iop/agx/white relative exposure` |
+| `agx_black` | `iop/agx/black relative exposure` |
+| `sigmoid_skew` | `iop/sigmoid/skew` |
+| `sigmoid_white` | `iop/sigmoid/target white` |
+| `sigmoid_black` | `iop/sigmoid/target black` |
+| `chroma` | `iop/colorbalancergb/global chroma` |
+| `brilliance` | `iop/colorbalancergb/global brilliance` |
+| `hue_shift` | `iop/colorbalancergb/hue shift` |
+| `saturation_shadows` | `iop/colorbalancergb/saturation/shadows` |
+| `saturation_midtones` | `iop/colorbalancergb/saturation/mid-tones` |
+| `saturation_highlights` | `iop/colorbalancergb/saturation/highlights` |
+| `brilliance_shadows` | `iop/colorbalancergb/brilliance/shadows` |
+| `brilliance_midtones` | `iop/colorbalancergb/brilliance/mid-tones` |
+| `brilliance_highlights` | `iop/colorbalancergb/brilliance/highlights` |
+
+`set_control` takes real units for all of them and reports what darktable applied (a value past the
+slider's limit is clamped and flagged). Ranges and defaults are in the `darktable_guide`. Notes:
+`highlight_clip` is raw-only (refused on JPEG/PNG), `denoise_strength` is much weaker on JPEGs, and
+a photo should use one tone mapper (`filmic_contrast`, `sigmoid_*` or `agx_*`) at a time.
+
+### Crop and straighten
+
+`crop` and `straighten` do not drive darktable's sliders. Tried live, `iop/crop/left` etc. do take
+the raw edge values, but they are set one edge at a time, so a sequence that passes through
+left >= right gives a degenerate frame (a 4x4 image was seen), and darktable's readback and size
+report lag. Instead each call writes one complete `crop` (or `ashift`, "rotate and perspective")
+history entry into a copy of the photo's XMP sidecar and loads it back, like the mask tools: one
+undo step, validated first, and (like masks) it needs the "write sidecar file" preference on.
+`straighten` rotates by -10..10 degrees and, by default, crops away the empty corners at the photo's
+own aspect ratio. Existing masks stay on the same picture content after `crop`; after `straighten`
+they shift and `list_masks` is approximate.
 
 ### Semantic looks (`apply_look`)
 
 `warmer` · `cooler` · `brighter` · `darker` · `punchy` · `vivid` · `muted` · `faded` · `moody` ·
-`golden` · `cinematic` · `soft`
+`golden` · `cinematic` · `soft` · `crisp` · `grainy` · `vignetted` · `film`
 
 Each is a curated sequence of nudges — for example, `moody` cools the white balance, dims the
 image, drops saturation, adds contrast, and deepens the shadows.

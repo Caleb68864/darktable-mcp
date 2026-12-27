@@ -41,6 +41,9 @@ TYPE_GRADIENT, TYPE_ELLIPSE, TYPE_BRUSH, TYPE_NON_CLONE = 16, 32, 64, 128
 _SHAPE_NAMES = {TYPE_CIRCLE: "circle", TYPE_PATH: "polygon", TYPE_GRADIENT: "gradient",
                 TYPE_ELLIPSE: "ellipse", TYPE_BRUSH: "brush", TYPE_GROUP: "group"}
 
+# dt_masks_points_states_t: a path node whose control points darktable computes (smooth) or keeps as stored
+STATE_NORMAL, STATE_USER = 1, 2
+
 # dt_masks_state_t (how a shape combines inside its group)
 STATE_USE, STATE_SHOW = 1, 2
 COMBINE_STATES = {"union": 8, "intersection": 16, "difference": 32, "exclusion": 64}
@@ -276,7 +279,7 @@ SHAPE_TYPES = ("circle", "ellipse", "polygon", "gradient")
 _SHAPE_KEYS = {
     "circle": {"x", "y", "radius"},
     "ellipse": {"x", "y", "radius_x", "radius_y", "rotation"},
-    "polygon": {"points"},
+    "polygon": {"points", "smooth"},
     "gradient": {"x", "y", "rotation", "softness"},
 }
 _COMMON_KEYS = {"type", "feather", "opacity", "combine"}
@@ -301,13 +304,25 @@ def build_shape(spec: Any, geometry: Geometry, extra_keys: frozenset[str] = froz
         points = spec.get("points")
         if not isinstance(points, list) or not 3 <= len(points) <= 200:
             raise MaskError("bad_shape", "a polygon needs 'points': a list of 3 to 200 [x, y] pairs")
-        packed = b""
+        smooth = spec.get("smooth", False)
+        if not isinstance(smooth, bool):
+            raise MaskError("bad_shape", "'smooth' must be true or false")
+        corners = []
         for point in points:
             if not isinstance(point, (list, tuple)) or len(point) != 2:
                 raise MaskError("bad_shape", "each polygon point must be an [x, y] pair")
-            px, py = geometry.to_mask(_number({"x": point[0]}, "x"), _number({"y": point[1]}, "y"))
-            # Control points on the corner give straight edges; state 2 keeps them as given.
-            packed += struct.pack("<8fi", px, py, px, py, px, py, feather, feather, 2)
+            corners.append(geometry.to_mask(_number({"x": point[0]}, "x"), _number({"y": point[1]}, "y")))
+        packed = b""
+        for index, (px, py) in enumerate(corners):
+            if smooth:
+                # What darktable's path tool stores for a node in state NORMAL (_path_init_ctrl_points):
+                # the Bezier form of a Catmull-Rom spline through the corners, closed around the ends.
+                (ax, ay), (bx, by) = corners[index - 1], corners[(index + 1) % len(corners)]
+                packed += struct.pack("<8fi", px, py, px + (ax - bx) / 6, py + (ay - by) / 6,
+                                      px + (bx - ax) / 6, py + (by - ay) / 6, feather, feather, STATE_NORMAL)
+            else:
+                # Control points on the corner give straight edges; state 2 keeps them as given.
+                packed += struct.pack("<8fi", px, py, px, py, px, py, feather, feather, STATE_USER)
         return TYPE_PATH, packed, len(points)
 
     x, y = geometry.to_mask(_number(spec, "x"), _number(spec, "y"))
@@ -387,6 +402,8 @@ def describe_form(form: Form, geometry: Geometry | None) -> dict[str, Any]:
         elif form.type & TYPE_PATH:
             nodes = [struct.unpack_from("<2f", form.points, 36 * i) for i in range(form.count)]
             info["points"] = [[round(v, 4) for v in geometry.to_display(px, py)] for px, py in nodes]
+            info["smooth"] = all(struct.unpack_from("<i", form.points, 36 * i + 32)[0] & STATE_NORMAL
+                                 for i in range(form.count))
             cx = cy = None
         else:
             return info
@@ -431,6 +448,10 @@ class HistoryItem:
     @property
     def multi_priority(self) -> int:
         return int(self._get("multi_priority", "0"))
+
+    @property
+    def multi_name(self) -> str:
+        return self._get("multi_name")
 
     @property
     def modversion(self) -> int:
@@ -545,6 +566,37 @@ class Sidecar:
         for key in ("history_current_hash", "history_auto_hash", "history_basic_hash"):
             self.description.attrib.pop(_DT + key, None)
         return num
+
+    # -- pipeline order (needed for extra instances of a module) --
+
+    @property
+    def iop_order_version(self) -> int:
+        try:
+            return int(self.description.get(_DT + "iop_order_version", "0"))
+        except ValueError:
+            return 0
+
+    def iop_order_list(self) -> list[tuple[str, int]]:
+        """The pipeline as (module, instance) pairs: the explicit list darktable writes when a module
+        has several instances (or a custom order), else the built-in order named by the version."""
+        text = self.description.get(_DT + "iop_order_list")
+        if text:
+            parts = text.split(",")
+            try:
+                if len(parts) % 2:
+                    raise ValueError("odd number of fields")
+                return [(parts[i], int(parts[i + 1])) for i in range(0, len(parts), 2)]
+            except ValueError as exc:
+                raise MaskError("bad_sidecar", f"unreadable iop_order_list in the sidecar: {exc}") from exc
+        names = BUILTIN_ORDERS.get(self.iop_order_version)
+        if names is None:
+            raise MaskError("unsupported_order", f"this photo uses module order version {self.iop_order_version}; "
+                            "only darktable 5.x's built-in orders (v5.0 RAW and JPEG) are supported for extra "
+                            "instances", hint="Reset the module order in darktable (module order: v5.0) first.")
+        return [(name, 0) for name in names]
+
+    def set_iop_order_list(self, entries: list[tuple[str, int]]) -> None:
+        self.description.set(_DT + "iop_order_list", ",".join(f"{name},{number}" for name, number in entries))
 
     # -- masks --
 
@@ -790,14 +842,17 @@ def list_masks(sidecar: Sidecar, geometry: Geometry | None) -> dict[str, Any]:
         if group is not None and not group.is_group:
             group = None
         blending = describe_blend(blend)
-        if group is None and not blending["active"]:
-            continue
+        if group is None and not blending["active"] and instance == 0:
+            continue  # (an extra instance is always listed, so its number can be found)
         shapes = [describe_form(by_id[member[0]], geometry) for member in group.members()
                   if member[0] in by_id] if group is not None else []
-        modules.append({"module": operation, "instance": instance, "enabled": item.enabled,
-                        "inverted": bool(struct.unpack_from("<I", blend, _OFF_MASK_COMBINE)[0]
-                                         & COMBINE_INVERT_DRAWN) and group is not None,
-                        "shapes": shapes, "blend": blending["blend"], "parametric": blending["parametric"]})
+        entry = {"module": operation, "instance": instance, "enabled": item.enabled,
+                 "inverted": bool(struct.unpack_from("<I", blend, _OFF_MASK_COMBINE)[0]
+                                  & COMBINE_INVERT_DRAWN) and group is not None,
+                 "shapes": shapes, "blend": blending["blend"], "parametric": blending["parametric"]}
+        if instance:
+            entry["name"] = item.multi_name
+        modules.append(entry)
     return {"modules": modules, "form_count": len(forms),
             "warnings": list(geometry.warnings) if geometry else []}
 
@@ -1400,4 +1455,169 @@ def _friendly_channel(index: int, cst: int, boost: float) -> _Channel | None:
         if spec.index == index and abs(boost - spec.boost) < 1e-3:
             return spec
     return None
+
+
+# ---- extra instances of a module ------------------------------------------------------------
+# darktable's "duplicate instance". In the sidecar an instance is a history entry whose
+# `multi_priority` is its number (0 is the module itself), plus an entry for it in
+# `darktable:iop_order_list` ("module,instance,module,instance,..."): darktable ignores a history entry
+# whose (module, instance) is not in that list (develop.c: "illegal iop_order"), and only writes the
+# list itself once a module has several instances (exif.cc). Without the list the built-in order named
+# by `iop_order_version` applies, which has instance 0 of every module only; so the list is written out
+# in full, with the new instance right after the last existing one. Checked against what darktable 5.6.0
+# itself writes after "duplicate instance" and against renders of two masked exposure instances.
+
+# The built-in pipeline orders of darktable 5.6.0 (iop_order.c: v50_order, v50_jpg_order), keyed by
+# `iop_order_version` (4 = v5.0 RAW, 5 = v5.0 JPEG); the JPEG one matches what a live session wrote out.
+_ORDER_V50_RAW = (
+    "rawprepare invert temperature rasterfile highlights cacorrect hotpixels rawdenoise demosaic "
+    "denoiseprofile bilateral rotatepixels scalepixels lens cacorrectrgb hazeremoval ashift flip "
+    "enlargecanvas overlay clipping liquify spots retouch exposure mask_manager tonemap toneequal "
+    "crop graduatednd profile_gamma equalizer colorin channelmixerrgb diffuse censorize "
+    "negadoctor blurs primaries nlmeans colorchecker defringe atrous lowpass highpass sharpen "
+    "colortransfer colormapping channelmixer basicadj colorharmonizer colorbalance colorequal "
+    "colorbalancergb rgbcurve rgblevels basecurve filmic sigmoid agx filmicrgb lut3d colisa "
+    "tonecurve levels shadhi zonesystem globaltonemap relight bilat colorcorrection colorcontrast "
+    "velvia vibrance colorzones bloom colorize lowlight monochrome grain soften splittoning "
+    "vignette colorreconstruct finalscale colorout clahe overexposed rawoverexposed dither "
+    "borders watermark gamma"
+)
+_ORDER_V50_JPEG = (
+    "rawprepare invert temperature rasterfile highlights cacorrect hotpixels rawdenoise demosaic "
+    "colorin denoiseprofile bilateral rotatepixels scalepixels lens cacorrectrgb hazeremoval "
+    "ashift flip enlargecanvas overlay clipping liquify spots retouch exposure mask_manager "
+    "tonemap toneequal crop graduatednd profile_gamma equalizer channelmixerrgb diffuse censorize "
+    "negadoctor blurs primaries nlmeans colorchecker defringe atrous lowpass highpass sharpen "
+    "colortransfer colormapping channelmixer basicadj colorharmonizer colorbalance colorequal "
+    "colorbalancergb rgbcurve rgblevels basecurve filmic sigmoid agx filmicrgb lut3d colisa "
+    "tonecurve levels shadhi zonesystem globaltonemap relight bilat colorcorrection colorcontrast "
+    "velvia vibrance colorzones bloom colorize lowlight monochrome grain soften splittoning "
+    "vignette colorreconstruct finalscale colorout clahe overexposed rawoverexposed dither "
+    "borders watermark gamma"
+)
+BUILTIN_ORDERS = {4: _ORDER_V50_RAW.split(), 5: _ORDER_V50_JPEG.split()}
+
+# Modules that cannot or should not get a second instance: darktable runs them once
+# (IOP_FLAGS_ONE_INSTANCE), they have no blending (so no mask could limit them), their settings point
+# at shapes of their own (retouch, spots), or this was not checked against the 5.6.0 source.
+NO_INSTANCES = frozenset(
+    "rawprepare invert temperature highlights cacorrect hotpixels demosaic rotatepixels scalepixels ashift "
+    "flip clipping mask_manager crop profile_gamma colorin negadoctor colortransfer colormapping finalscale "
+    "colorout overexposed rawoverexposed gamma rasterfile enlargecanvas equalizer clahe borders "
+    "retouch spots bilateral lens tonemap colorreconstruct".split())
+MAX_INSTANCE = 9
+INSTANCE_NAME_MAX = 40
+
+
+def _exposure_settings(params: bytes, modversion: int, settings: dict[str, Any]) -> bytes:
+    """Apply `exposure` (EV) and `black` (black level correction) to exposure's parameter blob.
+
+    dt_iop_exposure_params_t, version 7: mode, black, exposure, deflicker_percentile,
+    deflicker_target_level, compensate_exposure_bias, compensate_hilite_pres (7 x 4 bytes).
+    """
+    if modversion != 7 or len(params) != 28:
+        raise MaskError("unsupported_version", f"exposure settings are stored in version {modversion} "
+                        f"({len(params)} bytes); only version 7 (darktable 5.x) can be edited here")
+    mode, black, exposure, percentile, target, bias, hilite = struct.unpack("<i4f2i", params)
+    if mode != 0:
+        raise MaskError("unsupported_setting", "exposure is in automatic (deflicker) mode, where the exposure "
+                        "value is computed from the picture; switch it to manual in darktable first")
+    if "exposure" in settings:
+        exposure = _check_number(settings["exposure"], "exposure", -18.0, 18.0)
+    if "black" in settings:
+        black = _check_number(settings["black"], "black", -1.0, 1.0)
+    return struct.pack("<i4f2i", mode, black, exposure, percentile, target, bias, hilite)
+
+
+_INSTANCE_SETTINGS = {"exposure": (frozenset({"exposure", "black"}), _exposure_settings)}
+
+
+def add_instance(sidecar: Sidecar, operation: str, name: Any = "", settings: Any = None) -> dict[str, Any]:
+    """Add another instance of `operation`: a copy of instance 0's parameters with default blending."""
+    if operation in NO_INSTANCES:
+        raise MaskError("no_instances", f"'{operation}' cannot have a second instance (darktable runs it once, "
+                        "it has no blending, or it was not verified)")
+    if not isinstance(name, str) or len(name) > INSTANCE_NAME_MAX or any(ord(c) < 32 for c in name):
+        raise MaskError("bad_name", f"name must be text of at most {INSTANCE_NAME_MAX} characters")
+    base = sidecar.latest(operation, 0)
+    if base is None:
+        raise MaskError("module_not_in_history", f"'{operation}' has no entry in this photo's edit history",
+                        hint="Change one of the module's settings (or enable it) first. "
+                             f"Modules in the history: {sidecar.operations()}")
+    params = base.params
+    applied: dict[str, Any] = {}
+    if settings is not None:
+        if not isinstance(settings, dict) or not settings:
+            raise MaskError("bad_settings", 'settings must be an object such as {"exposure": -0.7}')
+        known = _INSTANCE_SETTINGS.get(operation)
+        if known is None:
+            raise MaskError("unsupported_setting", f"settings can be given for {sorted(_INSTANCE_SETTINGS)} only; "
+                            f"'{operation}' starts as a copy of its first instance",
+                            hint="Change its controls afterwards with set_control(..., instance=N).")
+        unknown = set(settings) - known[0]
+        if unknown:
+            raise MaskError("unsupported_setting", f"unknown settings {sorted(unknown)} for '{operation}'; "
+                            f"valid: {sorted(known[0])}")
+        params = known[1](params, base.modversion, settings)
+        applied = dict(settings)
+
+    _blend, cst = _require_blending(base)
+    blend = bytearray(_default_blend())            # blending off, opacity 100, no masks
+    struct.pack_into("<i", blend, _OFF_CST, cst)
+    _reset_parametric(blend)
+
+    order = sidecar.iop_order_list()
+    if not any(op == operation for op, _number in order):
+        raise MaskError("bad_sidecar", f"'{operation}' is not part of the sidecar's module order")
+    taken = {number for op, number in order if op == operation}
+    taken |= {item.multi_priority for item in sidecar.active_history() if item.operation == operation}
+    number = max(taken) + 1
+    if number > MAX_INSTANCE:
+        raise MaskError("too_many_instances", f"'{operation}' already uses instance numbers up to {max(taken)}; "
+                        f"at most {MAX_INSTANCE} are allowed (removed instances keep their number)")
+    last = max(i for i, (op, _n) in enumerate(order) if op == operation)
+    order.insert(last + 1, (operation, number))
+
+    label = name.strip()
+    attributes = _entry_attributes(base)
+    attributes.update(enabled="1", multi_priority=str(number), multi_name=label or str(number),
+                      multi_name_hand_edited="1" if label else "0", params=encode_blob(params),
+                      blendop_params=encode_blob(bytes(blend)))
+    num = sidecar.append_history(attributes, sidecar.forms())
+    sidecar.set_iop_order_list(order)
+    return {"module": operation, "instance": number, "name": label or str(number), "history_item": num,
+            "enabled": True, "settings": applied, "blending": "off (no mask, opacity 100, normal)"}
+
+
+def action_position(sidecar: Sidecar, operation: str, instance: int) -> int:
+    """The number darktable's action system (and so the Lua `dt.gui.action`) gives an instance: its place,
+    counted from 1, among the module's instances in pipeline order. Instance 0 always exists; the others
+    exist once they have a history entry."""
+    if instance != 0 and sidecar.latest(operation, instance) is None:
+        found = sorted({i.multi_priority for i in sidecar.active_history() if i.operation == operation} - {0})
+        raise MaskError("no_such_instance", f"'{operation}' has no instance {instance}",
+                        hint=f"Instances of '{operation}': {found or 'none'}; add one with add_module_instance")
+    loaded = {item.multi_priority for item in sidecar.active_history() if item.operation == operation} | {0}
+    order = [number for op, number in sidecar.iop_order_list() if op == operation and number in loaded]
+    if instance not in order:
+        raise MaskError("bad_sidecar", f"instance {instance} of '{operation}' is missing from the module order")
+    return order.index(instance) + 1
+
+
+def remove_instance(sidecar: Sidecar, operation: str, instance: int) -> dict[str, Any]:
+    """Switch an extra instance off. History cannot be deleted through the sidecar, so the instance
+    stays (disabled, numbered as before) and renders as if it were not there."""
+    if instance == 0:
+        raise MaskError("bad_instance", "instance 0 is the module itself; switch it off with set_module")
+    item = sidecar.latest(operation, instance)
+    if item is None:
+        existing = sorted({i.multi_priority for i in sidecar.active_history() if i.operation == operation} - {0})
+        raise MaskError("no_such_instance", f"'{operation}' has no instance {instance}",
+                        hint=f"Instances of '{operation}': {existing or 'none'}")
+    if not item.enabled:
+        raise MaskError("already_off", f"instance {instance} of '{operation}' is already switched off")
+    attributes = _entry_attributes(item)
+    attributes["enabled"] = "0"
+    num = sidecar.append_history(attributes, sidecar.forms())
+    return {"module": operation, "instance": instance, "history_item": num, "enabled": False}
 

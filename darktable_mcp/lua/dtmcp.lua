@@ -125,6 +125,27 @@ function dtmcp._wait_ready()
   dt.control.sleep(80)
 end
 
+-- Which image the darkroom last finished loading (set by darktable's "darkroom-image-loaded" event).
+dtmcp._shown = nil
+if dt.register_event then
+  dt.register_event("dtmcp-darkroom-shown", "darkroom-image-loaded", function(_, clean, image)
+    if clean and image then dtmcp._shown = image.id end
+  end)
+end
+
+-- After switching to the darkroom view with `img` selected, make sure `img` is what it shows. The
+-- switch itself loads the selected image; loading it a second time with display_image() right
+-- behind it crashed darktable 5.6.0 whenever the edit has extra module instances (the first load
+-- focuses an instance that the second load frees: use after free in dt_iop_request_focus). So wait
+-- for the load that is under way, and only fall back to display_image() if it never arrives.
+function dtmcp._show_after_switch(img)
+  for _ = 1, 100 do
+    if dtmcp._shown == img.id then return end
+    dt.control.sleep(50)
+  end
+  dt.gui.views.darkroom.display_image(img)
+end
+
 -- Safe dispatcher: the Python bridge calls dtmcp._call("name", ...). Any Lua error inside a
 -- helper is caught and returned as a structured {"error": ...} JSON string, so the client always
 -- gets something diagnosable instead of a raw DBus LuaError.
@@ -158,6 +179,37 @@ local CONTROLS = {
   filmic_contrast = "iop/filmicrgb/contrast",
   whites          = "iop/filmicrgb/white relative exposure",
   blacks          = "iop/filmicrgb/black relative exposure",
+  local_contrast  = "iop/bilat/detail",
+  sharpen         = "iop/sharpen/amount",
+  sharpen_radius  = "iop/sharpen/radius",
+  dehaze          = "iop/hazeremoval/strength",
+  vignette        = "iop/vignette/brightness",
+  vignette_start  = "iop/vignette/fall-off start",
+  vignette_falloff = "iop/vignette/fall-off radius",
+  grain           = "iop/grain/strength",
+  grain_size      = "iop/grain/coarseness",
+  denoise_strength = "iop/denoiseprofile/strength",
+  ca_strength     = "iop/cacorrectrgb/strength",
+  highlight_clip  = "iop/highlights/clipping threshold",
+  agx_contrast    = "iop/agx/curve/contrast",
+  agx_slope       = "iop/agx/look/slope",
+  agx_lift        = "iop/agx/look/lift",
+  agx_brightness  = "iop/agx/look/brightness",
+  agx_saturation  = "iop/agx/look/saturation",
+  agx_white       = "iop/agx/white relative exposure",
+  agx_black       = "iop/agx/black relative exposure",
+  sigmoid_skew    = "iop/sigmoid/skew",
+  sigmoid_white   = "iop/sigmoid/target white",
+  sigmoid_black   = "iop/sigmoid/target black",
+  chroma          = "iop/colorbalancergb/global chroma",
+  brilliance      = "iop/colorbalancergb/global brilliance",
+  hue_shift       = "iop/colorbalancergb/hue shift",
+  saturation_shadows    = "iop/colorbalancergb/saturation/shadows",
+  saturation_midtones   = "iop/colorbalancergb/saturation/mid-tones",
+  saturation_highlights = "iop/colorbalancergb/saturation/highlights",
+  brilliance_shadows    = "iop/colorbalancergb/brilliance/shadows",
+  brilliance_midtones   = "iop/colorbalancergb/brilliance/mid-tones",
+  brilliance_highlights = "iop/colorbalancergb/brilliance/highlights",
 }
 
 -- ---- internal helpers ----------------------------------------------------
@@ -166,6 +218,21 @@ local function current_image()
   if dtmcp._current then return dtmcp._current end
   local sel = dt.gui.selection()
   return sel and sel[1] or nil
+end
+
+-- Modules whose controls only exist for raw photos. Acting on their (never built) widgets with a
+-- JPEG/PNG open crashed darktable in testing, so refuse before touching them.
+local RAW_ONLY = { highlights = true }
+
+local function needs_raw(path)
+  local op = path:match("^iop/([^/]+)")
+  if op and RAW_ONLY[op] then
+    local img = current_image()
+    if not (img and img.is_raw) then
+      return "the " .. op .. " module only applies to raw photos; the open photo is not raw"
+    end
+  end
+  return nil
 end
 
 -- Images to act on: the lighttable selection if `all_selected` and non-empty, else current image.
@@ -313,9 +380,10 @@ function dtmcp.open_in_darkroom(query, image_id, folder)
   if dt.gui.current_view() == darkroom then
     darkroom.display_image(img)
   else
+    dtmcp._shown = nil
     dt.gui.current_view(darkroom)  -- explicit setter: reliably switches view (display_image alone isn't)
     dtmcp._wait_ready()
-    darkroom.display_image(img)
+    dtmcp._show_after_switch(img)
   end
   dtmcp._current = img
   -- The view switch + image load is asynchronous; wait until darkroom is active AND the
@@ -346,6 +414,8 @@ function dtmcp.adjust(control, direction, amount)
   end
   local effect = (direction == "down") and "down" or "up"
   amount = tonumber(amount) or 3
+  local raw_err = needs_raw(path)
+  if raw_err then return encode({ error = raw_err, where = "adjust" }) end
   dtmcp._wait_ready()                               -- don't race a pending render
   local module = path:gsub("/[^/]*$", "")
   dt.gui.action(module, 0, "enable", "on", 1)       -- ensure module enabled (element "on" is rejected)
@@ -361,6 +431,8 @@ local MODULES = {
   denoise = "denoiseprofile", color_calibration = "channelmixerrgb",
   shadows_highlights = "shadhi", color_balance = "colorbalancergb",
   sigmoid = "sigmoid", filmic = "filmicrgb", exposure = "exposure",
+  local_contrast = "bilat", sharpen = "sharpen", dehaze = "hazeremoval",
+  vignette = "vignette", grain = "grain", agx = "agx",
 }
 local WHITE_BALANCE = { as_shot = "as shot", camera_reference = "camera reference" }
 
@@ -371,25 +443,35 @@ local function ensure_darkroom()
   return nil
 end
 
-local function set_control_value(control, value)
+-- `position` addresses an extra module instance: darktable's action system counts the instances of
+-- a module in pipeline order, from 1 (0 = the preferred instance, which is what every caller but
+-- set_control uses). A position past the last instance silently lands on another one, so the caller
+-- (server.py) works the position out from the sidecar and has checked that the instance exists.
+local function set_control_value(control, value, position)
   local path = CONTROLS[control]
   if not path then return { ok = false, path = nil, error = "unknown control: " .. tostring(control) } end
+  local raw_err = needs_raw(path)
+  if raw_err then return { ok = false, path = path, error = raw_err } end
+  position = tonumber(position) or 0
   -- gsub returns (string, count): bind to a local so the count isn't passed as an extra arg.
   local module = path:gsub("/[^/]*$", "")
-  dt.gui.action(module, 0, "enable", "on", 1)  -- form validated live on 5.6.2
-  dt.gui.action(path, 0, "value", "set", value)
-  local readback = dt.gui.action(path, 0, "value", "", 0)
+  dt.gui.action(module, position, "enable", "on", 1)  -- form validated live on 5.6.2
+  -- "set" returns the value darktable actually applied, in real units and after clamping to the
+  -- slider's limits; the plain "value" readback is only a position (0..1, plus flag bits).
+  local applied = dt.gui.action(path, position, "value", "set", value)
+  local readback = dt.gui.action(path, position, "value", "", 0)
   if type(readback) ~= "number" or readback ~= readback then
     return { ok = false, path = path, readback = nil, error = "control readback was nil or invalid" }
   end
-  return { ok = true, path = path, readback = readback }
+  if type(applied) ~= "number" or applied ~= applied then applied = nil end
+  return { ok = true, path = path, readback = readback, applied = applied }
 end
 
-function dtmcp.set_control(control, value)
+function dtmcp.set_control(control, value, position)
   local err = ensure_darkroom()
   if err then return encode({ error = err }) end
   dtmcp._wait_ready()
-  local result = set_control_value(control and control:lower() or "", tonumber(value))
+  local result = set_control_value(control and control:lower() or "", tonumber(value), position)
   if not result.ok then return encode({ error = result.error, where = "set_control" }) end
   return encode(result)
 end
@@ -570,9 +652,10 @@ function dtmcp._with_flushed_history(img, fn)
   dt.control.sleep(150)
   local ok, res = pcall(fn)
   dt.gui.selection({ img })
+  dtmcp._shown = nil
   dt.gui.current_view(darkroom)
   dtmcp._wait_ready()
-  darkroom.display_image(img)
+  dtmcp._show_after_switch(img)
   dtmcp._wait_ready()
   if not ok then error(res) end
   return res
@@ -973,6 +1056,94 @@ function dtmcp.group_images(action, ids, all_selected)
     return encode({ action = action, ungrouped = #imgs })
   end
   return encode({ error = "unknown group action: " .. tostring(action) })
+end
+
+-- ---- reading and applying edits by photo (get_edit, copy_modules) -----------
+-- The server reads a photo's XMP sidecar, builds the new edit in Python and loads it back with
+-- image:apply_sidecar. These helpers locate the files and keep the sidecars on disk current.
+
+local function file_info(img)
+  return {
+    id = img.id, filename = img.filename, path = img.path, sidecar = img.sidecar,
+    width = img.width, height = img.height, is_raw = img.is_raw, version = img.duplicate_index,
+  }
+end
+
+local function image_by_id(image_id)
+  for i = 1, #dt.database do
+    local img = dt.database[i]
+    if img.id == image_id then return img end
+  end
+  return nil
+end
+
+-- True when `img` is the photo the darkroom is showing right now (its live edit is not on disk yet).
+local function shown_in_darkroom(img)
+  if dt.gui.current_view() ~= dt.gui.views.darkroom then return false end
+  local cur = current_image()
+  return cur ~= nil and cur.id == img.id
+end
+
+-- Where to read one photo's edit: a filename `query` (like copy_edit; several matches are refused
+-- and listed) or an exact `image_id`. A photo open in the darkroom is flushed to its sidecar first.
+function dtmcp.edit_source(query, image_id, folder)
+  local matches = find_matches(query, image_id, folder)
+  local img = matches[1]
+  if not img then return encode({ error = no_match_error("photo", query, image_id, folder), code = "not_found" }) end
+  if #matches > 1 then
+    return encode({
+      error = #matches .. " photos match '" .. tostring(query) .. "'; nothing was changed. "
+        .. "Call again with from_image_id (or from_folder) to choose the source.",
+      code = "ambiguous_source", match_count = #matches, candidates = candidates_from(matches, 1),
+    })
+  end
+  local function info()
+    local result = file_info(img)
+    result.open_in_darkroom = shown_in_darkroom(img)
+    return encode(result)
+  end
+  if shown_in_darkroom(img) then return dtmcp._with_flushed_history(img, info) end
+  return info()
+end
+
+-- The lighttable selection with the files needed to read each edit (the photo open in the darkroom
+-- is flushed first). Nothing is guessed: an empty selection is an error.
+function dtmcp.selected_edit_targets()
+  local selected = dt.gui.selection()
+  if not selected or #selected == 0 then
+    return encode({ error = "no photos are selected", code = "no_selection" })
+  end
+  local function collect()
+    local out = {}
+    for _, img in ipairs(selected) do
+      local result = file_info(img)
+      result.open_in_darkroom = shown_in_darkroom(img)
+      out[#out + 1] = result
+    end
+    return encode({ count = #out, images = out })
+  end
+  for _, img in ipairs(selected) do
+    if shown_in_darkroom(img) then return dtmcp._with_flushed_history(img, collect) end
+  end
+  return collect()
+end
+
+-- Replace one photo's edit (by id) with the sidecar at `path` without opening it in the darkroom.
+-- apply_sidecar leaves the photo's own XMP stale (darktable skips that write), so rewrite it with a
+-- no-op property assignment: that release writes the sidecar and keeps later reads of it current.
+function dtmcp.apply_sidecar_to(image_id, path)
+  local img = image_by_id(image_id)
+  if not img then return encode({ error = "no photo with id " .. tostring(image_id) }) end
+  if not path or path == "" then return encode({ error = "path required" }) end
+  local function run()
+    if not img:apply_sidecar(path) then
+      return encode({ error = "darktable could not read the sidecar: " .. path })
+    end
+    img.exif_maker = img.exif_maker
+    return encode({ applied = img.filename, id = img.id })
+  end
+  if shown_in_darkroom(img) then return dtmcp._with_flushed_history(img, run) end
+  return run()
 end
 
 -- ---- sidecar round trip (drawn masks, retouch) ------------------------------

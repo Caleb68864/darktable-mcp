@@ -17,6 +17,8 @@ from mcp.server.fastmcp import FastMCP, Image
 from . import compare
 from . import config as config_module
 from . import controls
+from . import framing
+from . import history
 from . import masks
 from . import overlay
 from .bridge import (
@@ -201,7 +203,9 @@ def get_current_image() -> dict[str, Any]:
 def adjust(control: str, direction: str, amount: int = 3) -> dict[str, Any]:
     """Nudge a control on the current photo and watch it change live.
 
-    control: one of brightness/exposure, warmth/temperature, tint, contrast, saturation, vibrance.
+    control: one of brightness/exposure, warmth/temperature, tint, contrast, saturation, vibrance,
+    shadows, highlights, local_contrast, sharpen, dehaze, vignette, grain, chroma, brilliance and
+    more (the full list is in the error for an unknown name and in `darktable_guide`).
     direction: "up" or "down".
     amount: relative step size 1 (tiny) to 10 (large); default 3.
 
@@ -233,7 +237,8 @@ def apply_look(look: str) -> dict[str, Any]:
     """Apply a one-word semantic look to the current photo by nudging several controls together.
 
     look: one of warmer, cooler, brighter, darker, punchy, vivid, muted, faded, moody, golden,
-    cinematic, soft. Use this for an overall vibe, then fine-tune with `adjust`.
+    cinematic, soft, crisp, grainy, vignetted, film. Use this for an overall vibe, then fine-tune
+    with `adjust`.
     """
     seq = controls.LOOKS.get(look.lower())
     if seq is None:
@@ -376,6 +381,225 @@ def copy_edit(from_query: str = "", all_selected: bool = False, from_image_id: i
         return {"ok": False, "error": "bad_query", "message": "query must not be empty (or pass from_image_id)"}
     return _guard(lambda: bridge.call("copy_edit", from_query, all_selected,
                                       *_trim_none(from_image_id, from_folder or None)))
+
+
+# ---- copying parts of an edit (history.py) ----
+
+def _lua_failure(reply: Any) -> dict[str, Any] | None:
+    """A tool-level failure for a Lua helper's reply that is an error (or not a table), else None."""
+    if not isinstance(reply, dict):
+        return {"ok": False, "error": "darktable_error", "message": "unexpected reply from darktable"}
+    if "error" in reply:
+        return _guard(lambda: reply)
+    return None
+
+
+def _load_sidecar(info: dict[str, Any], who: str) -> masks.Sidecar:
+    """Read and parse the sidecar darktable reported for a photo (`MaskError` when unusable)."""
+    path = Path(str(info.get("sidecar", "")))
+    if not path.is_file():
+        raise masks.MaskError(
+            "no_sidecar", f"no XMP sidecar found for {who} at {path}",
+            hint="Edits are read through sidecars. In darktable preferences > storage, set 'write sidecar file "
+                 "for each image' to 'on import' or 'after edit'.")
+    try:
+        return masks.Sidecar.parse(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise masks.MaskError("bad_sidecar", f"cannot read the sidecar of {who}: {exc}") from exc
+    except masks.MaskError as exc:
+        raise masks.MaskError(exc.code, f"{who}: {exc}", exc.hint) from exc
+
+
+def _photo_geometry(sidecar: masks.Sidecar, info: dict[str, Any]) -> masks.Geometry | None:
+    """Size and orientation of a photo for comparisons; None when they cannot be worked out."""
+    try:
+        exif = masks.read_exif_orientation(Path(str(info.get("path", ""))) / str(info.get("filename", "")))
+        return sidecar.geometry(int(info["width"]), int(info["height"]), exif)
+    except (masks.MaskError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _photo_kind(info: dict[str, Any]) -> tuple[bool, int, int]:
+    return bool(info.get("is_raw")), int(info.get("width") or 0), int(info.get("height") or 0)
+
+
+@mcp.tool()
+def get_edit(image_id: int | None = None) -> dict[str, Any]:
+    """Describe what a photo's edit consists of: the modules in its active history. Read-only.
+
+    Without `image_id` it describes the photo open in the darkroom (its live edit is saved first);
+    with `image_id` (from `search_images`, `list_collection`, ...) any library photo, which needs its
+    XMP sidecar on disk. Use it to see what an edit contains before `copy_modules` copies part of it,
+    or to answer "what did I do to this photo?".
+
+    Returns `history_end` (steps in effect), `history_length` and `undone_steps`, and one row per
+    module instance in stack order: `module` (darktable's internal name), `name` (the friendly name
+    other tools accept, when there is one), `instance`, `enabled`, `drawn_mask` and
+    `parametric_mask` (the module is limited to shapes / to a luminance, hue or chroma range;
+    `null` when unreadable), `automatic` (darktable applied it by itself, e.g. the scene-referred
+    defaults; `preset` names which) and `technical` (pipeline plumbing such as input/output colour
+    profile or raw preparation, which `copy_modules` refuses by default). Retouch rows carry
+    `spots`. A module with `automatic: false` and `technical: false` is the part worth copying.
+    """
+    if image_id is not None:
+        error = _bad_int(image_id, "image_id", 1, 2**31 - 1)
+        if error:
+            return error
+    try:
+        info = (bridge.call("edit_source", None, image_id, timeout=90) if image_id is not None
+                else bridge.call("sidecar_info", timeout=90))
+        failure = _lua_failure(info)
+        if failure:
+            return failure
+        described = history.describe_edit(_load_sidecar(info, str(info.get("filename", "the photo"))))
+        return {"ok": True, "result": {"image": info.get("filename"), "image_id": info.get("id"), **described}}
+    except masks.MaskError as exc:
+        return _mask_error(exc)
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+
+
+@mcp.tool()
+@_text_args("from_query", "from_folder")
+def copy_modules(from_query: str = "", modules: list[str] | None = None, all_selected: bool = False,
+                 include_masks: bool = True, from_image_id: int | None = None, from_folder: str = "",
+                 allow_technical: bool = False) -> dict[str, Any]:
+    """Copy only the named modules of one photo's edit onto the photo open in the darkroom, or
+    onto every photo in the lighttable selection, leaving all other modules of the target alone
+    ("copy the colour grade but not the crop or retouch"). `copy_edit` copies everything instead.
+
+    from_query / from_image_id / from_folder: the photo to copy from, resolved exactly as for
+    `copy_edit` (several matches: nothing is changed and `candidates` are listed).
+    modules: friendly names (`exposure`, `color_balance`, `filmic`, ...) or darktable internal names
+    (`colorbalancergb`, `retouch`, `crop`, ...); `get_edit` lists what the source has. Only a
+    module's base instance is copied: a source with extra instances of a named module is refused
+    (`multiple_instances`); use `copy_edit` for those.
+    all_selected: false = the photo open in the darkroom; true = every selected photo (except the
+    source). All targets are checked first and nothing is applied if any one is refused; the result
+    has one entry per photo in `results`.
+
+    Each module's latest active settings, including its blend settings, become a new history entry on
+    the target (like darktable's paste in append mode); an entry for a module the target already has
+    supersedes it. Undo works as usual for the darkroom photo.
+
+    Masks: drawn shapes a copied module uses come along. Ids are renumbered when they would collide
+    with ids already on the target (`shape_ids_renumbered`); the target's own shapes are kept.
+    `include_masks=false` copies the module without its drawn mask (a parametric mask stays);
+    `retouch` is refused then, since its spots are its whole point. Shapes are stored in the
+    unprocessed image's coordinates, so they land in the same place on a same-size, same-orientation
+    frame (a burst); if the photos differ in size or orientation a warning says so and nothing is
+    remapped, so check with `get_preview`. Modules that use another module's raster mask are refused.
+
+    Refused without `allow_technical=true`: `rawprepare`, `demosaic`, `colorin`, `colorout`, `gamma`,
+    `finalscale` -- plumbing tied to one file's sensor and profiles. Even with it they are only
+    copied between photos of the same kind (raw or not) and pixel size. Geometry modules (`flip`,
+    `crop`, `ashift`, `lens`, `liquify`, ...) are allowed when you name them; they are tied to the
+    frame, so differing photos produce a warning.
+
+    The source is read from its XMP sidecar (a source open in the darkroom is saved first), the
+    result goes in through darktable's own sidecar import, and the target's sidecar is rewritten.
+    """
+    if from_image_id is not None:
+        error = _bad_int(from_image_id, "from_image_id", 1, 2**31 - 1)
+        if error:
+            return error
+    elif not from_query.strip():
+        return {"ok": False, "error": "bad_query", "message": "query must not be empty (or pass from_image_id)"}
+    if not isinstance(modules, list) or not 1 <= len(modules) <= 40:
+        return {"ok": False, "error": "bad_modules", "message": "modules must be a list of 1 to 40 module names"}
+    operations: list[str] = []
+    for module in modules:
+        operation, error = _operation(module)
+        if error:
+            return error
+        if operation not in operations:
+            operations.append(operation)
+    for name, value in (("all_selected", all_selected), ("include_masks", include_masks),
+                        ("allow_technical", allow_technical)):
+        if not isinstance(value, bool):
+            return {"ok": False, "error": "bad_flag", "message": f"{name} must be a boolean"}
+    try:
+        info = bridge.call("edit_source", *_trim_none(from_query or None, from_image_id, from_folder or None),
+                           timeout=90)
+        failure = _lua_failure(info)
+        if failure:
+            return failure
+        source_name = str(info.get("filename", "the source photo"))
+        source = _load_sidecar(info, f"source photo {source_name}")
+        history.select_items(source, operations, allow_technical)   # refuse early, before touching a target
+        source_geometry = _photo_geometry(source, info)
+
+        def merge(target: masks.Sidecar, target_info: dict[str, Any], geometry: masks.Geometry | None
+                  ) -> dict[str, Any]:
+            if target_info.get("id") == info.get("id"):
+                raise masks.MaskError("same_photo", "the source and the target are the same photo",
+                                      hint="Open or select a different photo to copy onto.")
+            history.check_technical_fit(operations, allow_technical, _photo_kind(info), _photo_kind(target_info))
+            result = history.copy_modules(
+                source, target, operations, include_masks=include_masks, allow_technical=allow_technical,
+                source_geometry=source_geometry, target_geometry=geometry or _photo_geometry(target, target_info))
+            result["source"] = source_name
+            return result
+
+        if not all_selected:
+            return _sidecar_edit(lambda sidecar, geometry, target_info: merge(sidecar, target_info, geometry),
+                                 with_info=True)
+        return _copy_modules_to_selection(info, merge)
+    except masks.MaskError as exc:
+        return _mask_error(exc)
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+
+
+def _copy_modules_to_selection(source_info: dict[str, Any], merge) -> dict[str, Any]:
+    """Build every selected photo's new edit first, then apply them; report each photo."""
+    reply = bridge.call("selected_edit_targets", timeout=90)
+    failure = _lua_failure(reply)
+    if failure:
+        return failure
+    prepared: list[tuple[dict[str, Any], masks.Sidecar, dict[str, Any]]] = []
+    results: list[dict[str, Any]] = []
+    for target_info in reply.get("images", []):
+        name = str(target_info.get("filename"))
+        if target_info.get("id") == source_info.get("id"):
+            results.append({"image": name, "id": target_info.get("id"), "ok": True, "skipped": "this is the source"})
+            continue
+        try:
+            sidecar = _load_sidecar(target_info, name)
+            prepared.append((target_info, sidecar, merge(sidecar, target_info, _photo_geometry(sidecar, target_info))))
+        except masks.MaskError as exc:
+            payload = _mask_error(exc)
+            payload.update(message=f"{name}: {exc}", image=name, id=target_info.get("id"), results=results,
+                           nothing_applied=True)
+            return payload
+    if not prepared:
+        return {"ok": False, "error": "no_target", "message": "the selection contains only the source photo"}
+    for target_info, sidecar, report in prepared:
+        row: dict[str, Any] = {"image": target_info.get("filename"), "id": target_info.get("id"), **report}
+        fd, tmp = tempfile.mkstemp(suffix=".xmp", prefix="dtmcp_copy_")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(sidecar.to_text())
+            applied = bridge.call("apply_sidecar_to", target_info.get("id"), Path(tmp).as_posix(), timeout=90)
+        except Exception as exc:  # noqa: BLE001 - one failing photo must not hide the others
+            applied = {"error": str(exc)}
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        row["ok"] = not (isinstance(applied, dict) and applied.get("error"))
+        if not row["ok"]:
+            row["error"] = applied["error"]
+        results.append(row)
+    failed = [row for row in results if not row["ok"]]
+    applied = [row for row in results if row["ok"] and "skipped" not in row]
+    summary = {"source": source_info.get("filename"), "applied": len(applied), "failed": len(failed),
+               "results": results}
+    if failed:
+        return {"ok": False, "error": "partial_apply", "message": f"{len(failed)} of {len(results)} photos could "
+                "not be updated; the others were", "result": summary}
+    return {"ok": True, "result": summary}
 
 
 @mcp.tool()
@@ -1167,12 +1391,22 @@ def restart_darktable(confirm: bool = False) -> dict[str, Any]:
 
 @mcp.tool()
 @_text_args("control")
-def set_control(control: str, value: float) -> dict[str, Any]:
-    """Set an exact slider value in real units, then return its readback."""
+def set_control(control: str, value: float, instance: int = 0) -> dict[str, Any]:
+    """Set an exact slider value in real units and return the value darktable applied.
+
+    Same control names as `adjust` (see `darktable_guide` for each control's range and default).
+    A value past the slider's limit is clamped; the reply says `clamped`. Turns the control's
+    module on if it was off. Raw-only controls (highlight_clip) refuse JPEG/PNG photos.
+    `instance` addresses an extra instance of the control's module made with `add_module_instance`
+    (0, the default, is the module itself): set_control("exposure", -0.7, instance=1).
+    """
     name = control.lower()
     if name not in controls.CONTROLS:
         return {"ok": False, "error": "unknown_control",
                 "message": f"'{control}' is not a known control. Valid: {sorted(controls.CONTROLS)}"}
+    error = _bad_instance(instance)
+    if error:
+        return error
     try:
         if isinstance(value, bool):
             raise ValueError("bool is not a number")
@@ -1182,16 +1416,42 @@ def set_control(control: str, value: float) -> dict[str, Any]:
     if not controls.math.isfinite(number):
         return {"ok": False, "error": "bad_value", "message": "value must be a finite number"}
 
+    position = 0
+    operation = controls.CONTROLS[name].split("/")[1]
+    if instance or operation in _extra_instances:
+        # With extra instances darktable's own default target is whichever instance was used last,
+        # so even instance 0 is addressed by position. darktable numbers a module's instances by
+        # their place in the pipeline, which only the sidecar knows; this also checks the instance exists.
+        found = _sidecar_edit(lambda sidecar, _geometry: {
+            "position": masks.action_position(sidecar, operation, instance)}, write=False)
+        if not found.get("ok"):
+            return found
+        position = found["result"]["position"]
+
     def run() -> dict[str, Any]:
-        result = bridge.call("set_control", name, number)
-        if isinstance(result, dict) and isinstance(result.get("readback"), (int, float)):
-            bounds = controls.CONTROL_RANGES.get(name)
-            if bounds:
-                low, high = bounds
-                result["value"] = low + result["readback"] * (high - low)
+        result = bridge.call("set_control", name, number, *([position] if position else []))
+        if isinstance(result, dict) and position:
+            result["instance"] = instance
+        if isinstance(result, dict):
+            # darktable's own answer to "set" is the value it applied (real units, clamped to the
+            # slider's limits); the readback is only a 0..1 slider position plus flag bits (+2, +4).
+            applied = result.pop("applied", None)
+            readback = result.get("readback")
+            isnumber = isinstance(applied, (int, float)) and not isinstance(applied, bool)
+            if isnumber and controls.math.isfinite(applied):
+                result["value"] = round(applied, 5)  # darktable stores float32: 0.3 comes back as 0.29999995
                 result["units"] = "EV" if name in {"brightness", "exposure"} else "real"
-            else:
-                result["normalized"] = result.pop("readback")
+                result["clamped"] = abs(applied - number) > 0.01 * max(1.0, abs(number))
+                if isinstance(readback, (int, float)):
+                    result["normalized"] = result.pop("readback") % 2.0
+            elif isinstance(readback, (int, float)):
+                bounds = controls.CONTROL_RANGES.get(name)
+                if bounds:
+                    low, high = bounds
+                    result["value"] = low + (readback % 2.0) * (high - low)
+                    result["units"] = "EV" if name in {"brightness", "exposure"} else "real"
+                else:
+                    result["normalized"] = result.pop("readback")
         return result
     return _guard(run)
 
@@ -1218,6 +1478,45 @@ def set_white_balance(mode: str) -> dict[str, Any]:
         return {"ok": False, "error": "unknown_white_balance",
                 "message": f"mode must be one of {sorted(controls.WHITE_BALANCE_MODES)}"}
     return _guard(lambda: bridge.call("set_white_balance", name))
+
+
+@mcp.tool()
+def crop(left: float, top: float, right: float, bottom: float, aspect: str | None = None) -> dict[str, Any]:
+    """Crop the photo open in the darkroom. Fractions of the WHOLE (uncropped) photo as displayed:
+    left/top = 0 is the top-left corner, right/bottom = 1 the bottom-right; left < right and
+    top < bottom. `crop(0, 0, 1, 1)` removes the crop. The numbers always refer to the full frame,
+    so calling crop again replaces the previous crop rather than cropping the crop.
+
+    aspect (optional): "3:2", "4:5", "1:1", "16:9" (width:height as displayed; "2:3" is portrait)
+    or "original". The result is the largest box of that aspect ratio, centred inside the given
+    box (use crop(0, 0, 1, 1, "1:1") for a centred square of the whole photo). The reply reports
+    the final box, size in pixels and aspect. Existing masks stay on the same picture content.
+    Call `get_preview` afterwards to check the framing; `reset_current` also removes the crop.
+    """
+    if aspect is not None and not isinstance(aspect, str):
+        return {"ok": False, "error": "bad_aspect", "message": "aspect must be text such as '3:2'"}
+    return _sidecar_edit(lambda sidecar, geometry: framing.set_crop(
+        sidecar, geometry, left, top, right, bottom, aspect))
+
+
+@mcp.tool()
+def straighten(degrees: float, crop_to_fit: bool = True) -> dict[str, Any]:
+    """Rotate the photo open in the darkroom by a small angle to level a tilted horizon.
+
+    degrees: -10 to 10. Positive turns the picture counter-clockwise on screen (the right side
+    rises, the left side drops): use it when the horizon runs downhill to the right. Negative turns
+    it clockwise. 0 removes the rotation. Judge the tilt on a `get_preview` first, then confirm.
+    crop_to_fit (default true): crops away the empty corners the rotation would otherwise leave,
+    keeping the photo's aspect ratio (the picture gets slightly tighter). false keeps the whole
+    rotated frame with empty (black) corners.
+    Rotation is done by darktable's "rotate and perspective" module; a photo that already has
+    perspective correction is refused. Mask positions (`add_mask`, `retouch`) are only approximate
+    afterwards — straighten first, then place masks.
+    """
+    if not isinstance(crop_to_fit, bool):
+        return {"ok": False, "error": "bad_flag", "message": "crop_to_fit must be a boolean"}
+    return _sidecar_edit(lambda sidecar, geometry: framing.set_straighten(
+        sidecar, geometry, degrees, crop_to_fit))
 
 
 MAX_RECIPE_STEPS = 50
@@ -1425,9 +1724,18 @@ def _operation(module: Any) -> tuple[str | None, dict[str, Any] | None]:
     return name, None
 
 
-def _sidecar_edit(edit, write: bool = True) -> dict[str, Any]:
+_extra_instances: set[str] = set()   # modules that have extra instances on the photo last read
+
+
+def _note_extra_instances(sidecar: masks.Sidecar) -> None:
+    _extra_instances.clear()
+    _extra_instances.update(item.operation for item in sidecar.active_history() if item.multi_priority > 0)
+
+
+def _sidecar_edit(edit, write: bool = True, with_info: bool = False) -> dict[str, Any]:
     """Flush the open photo's edit to its sidecar, run `edit(sidecar, geometry)` on a copy and
-    load the result back into darktable as one undoable step."""
+    load the result back into darktable as one undoable step. With `with_info`, `edit` also
+    receives darktable's report on the photo (id, filename, size, is_raw) as a third argument."""
     try:
         info = bridge.call("sidecar_info", timeout=90)
         if not isinstance(info, dict) or info.get("error"):
@@ -1448,7 +1756,9 @@ def _sidecar_edit(edit, write: bool = True) -> dict[str, Any]:
             swapped = (final_w > final_h) != (width > height)
         image_path = Path(str(info.get("path", ""))) / str(info.get("filename", ""))
         geometry = sidecar.geometry(width, height, masks.read_exif_orientation(image_path), swapped)
-        result = edit(sidecar, geometry)
+        _note_extra_instances(sidecar)
+        result = edit(sidecar, geometry, info) if with_info else edit(sidecar, geometry)
+        _note_extra_instances(sidecar)
         if write:
             fd, tmp = tempfile.mkstemp(suffix=".xmp", prefix="dtmcp_masks_")
             try:
@@ -1470,8 +1780,62 @@ def _sidecar_edit(edit, write: bool = True) -> dict[str, Any]:
         return _error_payload(exc)
 
 
+def _bad_instance(instance: Any) -> dict[str, Any] | None:
+    return _bad_int(instance, "instance", 0, masks.MAX_INSTANCE)
+
+
 @mcp.tool()
-def add_mask(module: str, shapes: list[dict], invert: bool = False, replace: bool = False) -> dict[str, Any]:
+def add_module_instance(module: str, name: str = "", settings: dict | None = None) -> dict[str, Any]:
+    """Add a second (third, ...) instance of a module, so one module can do two local jobs.
+
+    A module carries one mask, so "brighten the face AND darken the sky" needs two exposure
+    instances: the first brightens the face, the second darkens the sky, each with its own mask.
+    The new instance starts as a copy of the module's first instance (its current settings), switched
+    on, with blending at its default (no mask, opacity 100), and runs right after the existing ones.
+    The module must already be part of the edit (set one of its controls first). Returns the new
+    `instance` number (1 for the first extra one); pass it as `instance=` to `add_mask`,
+    `add_parametric_mask`, `set_blend`, `clear_mask` and `set_control`. (`adjust`, `apply_look` and
+    recipes still act on one instance only, the one darktable last used: avoid them while a module
+    has extra instances.)
+    Not available for modules darktable runs once (white balance, input/output colour profile, crop,
+    orientation, demosaic, ...) or that have no blending.
+    - `name`: optional label shown in darktable's module header (default: the instance number).
+    - `settings`: optional parameter overrides applied to the new instance. Supported for
+      "exposure": {"exposure": EV -18..18, "black": -1..1}. For other modules leave it out and
+      change the instance's controls with `set_control(control, value, instance=N)`.
+    Example, bright face and darker sky: `set_control("exposure", 0.5)`; `add_mask("exposure",
+    [face ellipse])`; `add_module_instance("exposure", settings={"exposure": -0.7})` -> instance 1;
+    `add_mask("exposure", [{"type": "gradient", "x": 0.5, "y": 0.4, "rotation": 90}], instance=1)`.
+    Check with `get_preview(show_masks=true)`. `remove_module_instance` switches an instance off.
+    """
+    operation, error = _operation(module)
+    if error:
+        return error
+    error = _bad_text(name, "name", masks.INSTANCE_NAME_MAX)
+    if error:
+        return error
+    return _sidecar_edit(lambda sidecar, _geometry: masks.add_instance(sidecar, operation, name, settings))
+
+
+@mcp.tool()
+def remove_module_instance(module: str, instance: int) -> dict[str, Any]:
+    """Switch off an extra instance made with `add_module_instance`, so it no longer affects the photo.
+
+    The instance is disabled rather than deleted (a sidecar edit cannot delete history), so its
+    number stays taken; `list_masks` still shows it with `enabled: false`. Instance 0 is the module
+    itself: use `set_module` to switch that off."""
+    operation, error = _operation(module)
+    if error:
+        return error
+    error = _bad_instance(instance)
+    if error:
+        return error
+    return _sidecar_edit(lambda sidecar, _geometry: masks.remove_instance(sidecar, operation, instance))
+
+
+@mcp.tool()
+def add_mask(module: str, shapes: list[dict], invert: bool = False, replace: bool = False,
+             instance: int = 0) -> dict[str, Any]:
     """Limit a module's effect to drawn shapes on the photo open in the darkroom (a local edit).
 
     Positions are fractions of the photo as shown by `get_preview`: x 0 = left edge, 1 = right;
@@ -1480,7 +1844,9 @@ def add_mask(module: str, shapes: list[dict], invert: bool = False, replace: boo
     - {"type": "circle", "x": 0.5, "y": 0.4, "radius": 0.1}
     - {"type": "ellipse", "x": .., "y": .., "radius_x": 0.2, "radius_y": 0.1, "rotation": 0}
       (rotation in degrees, clockwise)
-    - {"type": "polygon", "points": [[x, y], [x, y], [x, y], ...]}  (straight edges, 3+ points)
+    - {"type": "polygon", "points": [[x, y], [x, y], [x, y], ...]}  (3+ points; straight edges, or
+      with `"smooth": true` a closed smooth curve passing through every point, like darktable's own
+      path tool: use it to trace a person, an animal or any rounded outline with 6-12 points)
     - {"type": "gradient", "x": 0.5, "y": 0.4, "rotation": 90, "softness": 0.5}
       The line passes through (x, y); the mask fades out towards `rotation` (0 = right,
       90 = down, 180 = left, 270 = up). 90 covers everything above the line (a sky);
@@ -1492,6 +1858,8 @@ def add_mask(module: str, shapes: list[dict], invert: bool = False, replace: boo
     (darktable's internal names also work). The module must already be part of the edit: set one
     of its controls first, then mask it. `invert=true` applies the module everywhere except the
     shapes. `replace=true` discards the module's existing mask instead of adding to it.
+    `instance` picks which instance of the module is masked: 0 (default) is the module itself, 1, 2, ...
+    are the extra instances made by `add_module_instance` (each carries its own mask).
     Always call `get_preview` afterwards to check the mask landed where intended.
     """
     operation, error = _operation(module)
@@ -1499,23 +1867,31 @@ def add_mask(module: str, shapes: list[dict], invert: bool = False, replace: boo
         return error
     if not isinstance(invert, bool) or not isinstance(replace, bool):
         return {"ok": False, "error": "bad_flag", "message": "invert and replace must be booleans"}
+    error = _bad_instance(instance)
+    if error:
+        return error
     return _sidecar_edit(lambda sidecar, geometry: masks.add_mask(
-        sidecar, operation, shapes, geometry, invert=invert, replace_existing=replace))
+        sidecar, operation, shapes, geometry, invert=invert, replace_existing=replace, instance=instance))
 
 
 @mcp.tool()
-def clear_mask(module: str, kind: str = "all") -> dict[str, Any]:
+def clear_mask(module: str, kind: str = "all", instance: int = 0) -> dict[str, Any]:
     """Remove a module's mask so it affects the whole photo again.
 
     `kind` "all" (default) removes the drawn mask and the parametric (luminance/hue/chroma) mask;
     "drawn" or "parametric" removes just that one and keeps the other. Opacity and blend mode
-    (`set_blend`) are kept. Use module "retouch" to remove every retouch spot."""
+    (`set_blend`) are kept. Use module "retouch" to remove every retouch spot. `instance` is the
+    module instance whose mask is removed (0 = the module itself, see `add_module_instance`)."""
     operation, error = _operation(module)
     if error:
         return error
     if kind not in ("all", "drawn", "parametric"):
         return {"ok": False, "error": "bad_kind", "message": "kind must be 'all', 'drawn' or 'parametric'"}
-    return _sidecar_edit(lambda sidecar, _geometry: masks.clear_mask(sidecar, operation, kind=kind))
+    error = _bad_instance(instance)
+    if error:
+        return error
+    return _sidecar_edit(lambda sidecar, _geometry: masks.clear_mask(
+        sidecar, operation, instance=instance, kind=kind))
 
 
 @mcp.tool()
@@ -1523,7 +1899,9 @@ def list_masks() -> dict[str, Any]:
     """List the modules on the open photo that carry masks, retouch spots or a changed opacity or
     blend mode. For each: its drawn shapes (positions in the same 0..1 preview coordinates
     `add_mask` uses), its `blend` settings (opacity, blend mode, mask mode, mask refinement) and
-    its `parametric` ranges (channel, low, high, soft; a hue range with low > high wraps)."""
+    its `parametric` ranges (channel, low, high, soft; a hue range with low > high wraps). Every
+    entry has an `instance` number (0 = the module itself; extra instances from `add_module_instance`
+    are always listed, with their `name`). A polygon reports `smooth` (true = curved outline)."""
     return _sidecar_edit(masks.list_masks, write=False)
 
 
@@ -1555,7 +1933,8 @@ def retouch(spots: list[dict], replace: bool = False) -> dict[str, Any]:
 @mcp.tool()
 def set_blend(module: str, opacity: float | None = None, blend_mode: str | None = None,
               mask_feather: float | None = None, mask_blur: float | None = None,
-              mask_contrast: float | None = None, mask_brightness: float | None = None) -> dict[str, Any]:
+              mask_contrast: float | None = None, mask_brightness: float | None = None,
+              instance: int = 0) -> dict[str, Any]:
     """Change how strongly a module's effect is mixed into the photo, and how it is mixed.
 
     Only the arguments you give change; everything else on the module stays as it is. The module
@@ -1575,19 +1954,24 @@ def set_blend(module: str, opacity: float | None = None, blend_mode: str | None 
       0-100 px (plain blur of the mask, for a soft edge), `mask_contrast` -100..100 (positive makes
       the mask edge harder, negative softer), `mask_brightness` -100..100 (positive grows the
       masked area, negative shrinks it). Pixel sizes refer to the full-resolution photo.
+    `instance` picks the module instance (0 = the module itself; see `add_module_instance`).
     Returns the module's resulting opacity, blend mode and mask settings.
     """
     operation, error = _operation(module)
     if error:
         return error
+    error = _bad_instance(instance)
+    if error:
+        return error
     return _sidecar_edit(lambda sidecar, _geometry: masks.set_blend(
         sidecar, operation, opacity=opacity, blend_mode=blend_mode, mask_feather=mask_feather,
-        mask_blur=mask_blur, mask_contrast=mask_contrast, mask_brightness=mask_brightness))
+        mask_blur=mask_blur, mask_contrast=mask_contrast, mask_brightness=mask_brightness,
+        instance=instance))
 
 
 @mcp.tool()
 def add_parametric_mask(module: str, channel: str, low: float, high: float, soft: float | None = None,
-                        invert: bool = False, replace: bool = False) -> dict[str, Any]:
+                        invert: bool = False, replace: bool = False, instance: int = 0) -> dict[str, Any]:
     """Limit a module to a range of tones or colours of the photo (a luminosity or colour mask).
 
     The mask looks at the module's INPUT picture, so it follows the photo's own tones: "shadows
@@ -1610,6 +1994,7 @@ def add_parametric_mask(module: str, channel: str, low: float, high: float, soft
     saturated greens), and the same channel again replaces its range. A drawn mask on the module
     is kept and combined: the module then affects only pixels inside the shapes AND in the range.
     `replace=true` first discards all of the module's existing masks, drawn and parametric.
+    `instance` picks the module instance (0 = the module itself; see `add_module_instance`).
     Examples: darken only the sky's bright part: exposure -0.7, then
     add_parametric_mask("exposure", "luminance", 60, 100). Cool the shadows: set a colour
     control, then luminance 0..35. Always `get_preview` afterwards; `list_masks` shows the range.
@@ -1619,8 +2004,12 @@ def add_parametric_mask(module: str, channel: str, low: float, high: float, soft
         return error
     if not isinstance(invert, bool) or not isinstance(replace, bool):
         return {"ok": False, "error": "bad_flag", "message": "invert and replace must be booleans"}
+    error = _bad_instance(instance)
+    if error:
+        return error
     return _sidecar_edit(lambda sidecar, _geometry: masks.add_parametric_mask(
-        sidecar, operation, channel, low, high, soft, invert=invert, replace_existing=replace))
+        sidecar, operation, channel, low, high, soft, invert=invert, replace_existing=replace,
+        instance=instance))
 
 
 @mcp.tool()
