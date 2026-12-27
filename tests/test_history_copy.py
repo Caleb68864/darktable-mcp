@@ -873,3 +873,29 @@ def test_lua_apply_sidecar_to_a_darkroom_photo_goes_through_a_flush(tmp_path):
     out = run_lua(tmp_path, 'dtmcp._encode({ r = dtmcp._call("apply_sidecar_to", 3, "/tmp/x.xmp"), flushed = FLUSHED })',
                   before, after)
     assert out["flushed"] == [3] and '"applied":"c.jpg"' in out["r"]
+
+
+def test_copy_edit_refuses_a_source_with_masks_or_instances(monkeypatch):
+    from darktable_mcp import server
+
+    calls = []
+    monkeypatch.setattr(server, "_local_edit_modules", lambda *a: ["exposure", "exposure:1"])
+    monkeypatch.setattr(server.bridge, "call", lambda *a, **k: calls.append(a) or {})
+    reply = server.copy_edit("a.jpg")
+    assert reply["ok"] is False and reply["error"] == "has_local_edits"
+    assert reply["modules"] == ["exposure", "exposure:1"] and "copy_modules" in reply["hint"]
+    assert calls == []
+
+
+def test_copy_edit_still_copies_when_the_source_cannot_be_read(monkeypatch):
+    from darktable_mcp import server
+
+    calls = []
+
+    def call(name, *args, **kwargs):
+        calls.append(name)
+        return {"error": "nope"} if name == "edit_source" else {"copied": 1}
+
+    monkeypatch.setattr(server.bridge, "call", call)
+    assert server.copy_edit("a.jpg")["ok"] is True
+    assert calls == ["edit_source", "copy_edit"]

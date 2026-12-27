@@ -235,7 +235,7 @@ right controls.
 
 ## Tools reference
 
-The server exposes **63 tools**. All editing/organizing tools act on the photo currently open in
+The server exposes **65 tools**. All editing/organizing tools act on the photo currently open in
 the darkroom by default; those noted below accept `all_selected=true` to act on the entire
 lighttable selection instead.
 

@@ -370,6 +370,9 @@ def copy_edit(from_query: str = "", all_selected: bool = False, from_image_id: i
               from_folder: str = "") -> dict[str, Any]:
     """Copy the full edit from one photo onto the current photo (or the whole selection).
 
+    Refused (`has_local_edits`) when the source edit has drawn masks or extra module instances:
+    this copy cannot carry them. Use `copy_modules` for such edits.
+
     from_query: a filename substring of the photo whose edit you want to copy.
     If more than one library photo matches, nothing is changed and the error lists the
     `candidates` (id, filename, folder, version); repeat the call with `from_image_id` (exact) or
@@ -381,8 +384,36 @@ def copy_edit(from_query: str = "", all_selected: bool = False, from_image_id: i
             return error
     elif not from_query.strip():
         return {"ok": False, "error": "bad_query", "message": "query must not be empty (or pass from_image_id)"}
+    local = _local_edit_modules(from_query, from_image_id, from_folder)
+    if local:
+        return {"ok": False, "error": "has_local_edits",
+                "message": "the source edit uses drawn masks or extra module instances (" + ", ".join(local)
+                           + "), which this whole-edit copy cannot carry: the masks would be dropped and the "
+                             "masked modules applied to the whole picture",
+                "hint": "Use copy_modules with the module names from get_edit instead; it copies masks and "
+                        "instances correctly.", "modules": local}
     return _guard(lambda: bridge.call("copy_edit", from_query, all_selected,
                                       *_trim_none(from_image_id, from_folder or None)))
+
+
+def _local_edit_modules(from_query: str, from_image_id: int | None, from_folder: str) -> list[str]:
+    """Selectors of the source photo's enabled modules that have a drawn mask or are extra instances.
+    `copy_edit` goes through a darktable style, which drops drawn masks and doubles up instances
+    (measured: a masked exposure arrived twice, unmasked). Empty when the source cannot be read, so
+    the plain copy still works without sidecars."""
+    try:
+        info = bridge.call("edit_source", *_trim_none(from_query or None, from_image_id, from_folder or None),
+                           timeout=90)
+        if not isinstance(info, dict) or "error" in info:
+            return []
+        path = Path(str(info.get("sidecar", "")))
+        if not path.is_file():
+            return []
+        described = history.describe_edit(masks.Sidecar.parse(path.read_text(encoding="utf-8")))
+        return [str(m.get("selector") or m.get("module")) for m in described.get("modules", [])
+                if m.get("enabled") and (m.get("drawn_mask") or m.get("instance"))]
+    except Exception:  # noqa: BLE001 - a failed check must not block the copy
+        return []
 
 
 # ---- copying parts of an edit (history.py) ----

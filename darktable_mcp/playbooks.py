@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 # Tools that another change adds; playbooks may mention them as an OPTIONAL alternative step, so the
 # tests allow them to be missing (every playbook must work without them) but check calls when present.
-OPTIONAL_TOOLS = frozenset({"tone_equalizer", "color_equalizer"})
+OPTIONAL_TOOLS: frozenset[str] = frozenset()
 
 SERVER_INSTRUCTIONS = (
     "darktable-mcp drives a live darktable session. Before any local edit (mask, retouch, crop, "
@@ -165,7 +165,7 @@ other half changing. Read `local-edit-basics` first for the loop and the checks.
    Range +0.1 to +0.4.
 10. Tone down: `set_blend("exposure", opacity=75)`. Then `mark_checkpoint("sky done")`.
 
-Optional alternative: if `tone_equalizer` exists, `tone_equalizer(highlights=-0.7)` darkens the bright
+Alternative: `tone_equalizer(highlights=-0.7)` darkens the bright
 tones everywhere with no mask; use it when the sky is the only bright area, not when the foreground
 has bright parts that must stay.
 
@@ -263,7 +263,7 @@ Local lightening (dodge) and darkening (burn) with soft masks, one exposure inst
    `add_parametric_mask("exposure", "luminance", 0, 45, instance=1)` (shape AND range).
 8. Repeat in small steps; stop when you stop seeing improvement. `mark_checkpoint("dodge and burn done")`.
 
-Optional: if `tone_equalizer` exists it reshapes tones across the whole picture (no mask); it does
+`tone_equalizer` reshapes tones across the whole picture (no mask); it does
 not replace local dodge and burn.
 
 ## Starting values and range
@@ -442,12 +442,12 @@ Edit one photo well, then give the rest of a set the same look. Read `safe-exper
 - Photos that differ in light: copy parametric masks (they follow the tones) but pass
   `include_masks=false` to leave out drawn shapes (the module is copied without its drawn mask;
   `retouch` is then refused).
-- `copy_edit` copies EVERYTHING (crop and retouch spots included) and is built on darktable's style
-  mechanism. Measured on a photo whose `exposure` had a drawn mask: the target got `exposure` twice (the
-  base and an extra instance 1) and NO drawn mask, so the brightening hit the whole picture twice. A style
-  from `create_style_from_current` is applied the same way. Prefer `copy_modules`; if you use `copy_edit`
-  or a style, check the target with `get_edit` and `list_masks` (extra instances, missing masks) and
-  `get_preview`, and only on near-identical frames.
+- `copy_edit` copies EVERYTHING (crop included) through darktable's style mechanism, which cannot carry
+  drawn masks or extra module instances. It refuses such a source with `has_local_edits` and lists the
+  modules; use `copy_modules` for those. A style from `create_style_from_current` has the same limit and
+  is NOT checked: measured on a masked `exposure`, the target got `exposure` twice and no mask, so the
+  change hit the whole picture twice. After applying a style check `get_edit`, `list_masks` and
+  `get_preview`.
 - Exposure and white balance are per-photo facts: after copying, check each frame, and leave `temperature`
   alone unless the light is identical.
 - `copy_modules` refuses `rawprepare`, `demosaic`, `colorin`, `colorout`, `gamma` unless `allow_technical=true`;

@@ -139,7 +139,7 @@ end
 -- focuses an instance that the second load frees: use after free in dt_iop_request_focus). So wait
 -- for the load that is under way, and only fall back to display_image() if it never arrives.
 function dtmcp._show_after_switch(img)
-  for _ = 1, 100 do
+  for _ = 1, 300 do   -- up to 15 s: a slow raw load must not trigger the risky fallback below
     if dtmcp._shown == img.id then return end
     dt.control.sleep(50)
   end
@@ -397,13 +397,21 @@ function dtmcp.open_in_darkroom(query, image_id, folder)
   -- unless an image is selected/acted-on, so the view stays "lighttable".
   dt.gui.selection({ img })
   if dt.gui.current_view() == darkroom then
-    darkroom.display_image(img)
-  else
-    dtmcp._shown = nil
-    dt.gui.current_view(darkroom)  -- explicit setter: reliably switches view (display_image alone isn't)
-    dtmcp._wait_ready()
-    dtmcp._show_after_switch(img)
+    -- Never load another photo while staying in the darkroom: darktable 5.6.0 keeps a pointer to the
+    -- focused module, and when that is an extra instance the load frees it and then uses it
+    -- (segfault in dt_iop_request_focus). Leaving the darkroom drops the focus cleanly.
+    dt.gui.current_view(dt.gui.views.lighttable)
+    for _ = 1, 60 do
+      if dt.gui.current_view() ~= darkroom then break end
+      dt.control.sleep(50)
+    end
+    dt.control.sleep(150)
+    dt.gui.selection({ img })
   end
+  dtmcp._shown = nil
+  dt.gui.current_view(darkroom)  -- explicit setter: reliably switches view (display_image alone isn't)
+  dtmcp._wait_ready()
+  dtmcp._show_after_switch(img)
   dtmcp._current = img
   -- The view switch + image load is asynchronous; wait until darkroom is active AND the
   -- pixelpipe is ready (a module slider reads a real number, not nan) before returning, so
