@@ -845,7 +845,10 @@ function dtmcp.export_image(path, ext, max_size)
     fmt.max_height = tonumber(max_size)
   end
   return dtmcp._with_flushed_history(img, function()
-    fmt:write_image(img, path, true)
+    -- The third argument is allow_upscale. With true, darktable enlarges the photo to max_width x
+    -- max_height, and a format's default maximum is 65535 px: a full-resolution export then asked
+    -- for a 65535 px wide picture and crashed darktable. false = never larger than the photo.
+    fmt:write_image(img, path, false)
     return encode({ exported = path, image = img.filename })
   end)
 end
