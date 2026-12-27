@@ -79,6 +79,8 @@ def _ashift_params(sidecar: Sidecar) -> tuple | None:
 def frame_size(sidecar: Sidecar, geometry: Geometry) -> tuple[float, float]:
     """Pixel size of the frame the crop module cuts from (displayed orientation, before the crop)."""
     width, height = replace(geometry, crop=(0.0, 0.0, 1.0, 1.0)).display_size
+    if geometry.rotation is not None:
+        return width, height             # a plain rotation is already part of the geometry
     state = _ashift_params(sidecar)
     if state is None:
         return width, height
@@ -228,7 +230,10 @@ def set_straighten(sidecar: Sidecar, geometry: Geometry, degrees: Any, crop_to_f
     if crop_item is not None and crop_item.enabled:
         warnings.append("an existing crop was set against the previous frame; call crop() again")
     if not off:
-        warnings.append("the photo was rotated: positions given to add_mask/retouch are approximate; "
-                        "check with get_preview")
+        # A plain rotation is modelled exactly (Geometry.rotation), unless the photo's module order is unusual.
+        _rotation, problem = sidecar._plain_rotation(sidecar.latest("ashift"), (inner_w, inner_h))
+        if problem is not None:
+            warnings.append(f"the photo was rotated, but its module order is unusual ({problem}): positions "
+                            "given to add_mask/retouch may be approximate; check with get_preview")
     return {"module": "ashift", "history_item": num, "degrees": 0.0 if off else round(value, 4),
             "removed": off, "cropped_to_fit": bool(crop_to_fit and not off), "warnings": warnings}

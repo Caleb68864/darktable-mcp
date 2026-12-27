@@ -242,6 +242,10 @@ def _geometries():
     for orientation in range(8):
         yield masks.Geometry(1200, 800, orientation)
         yield masks.Geometry(3516, 2328, orientation, (0.1, 0.2, 0.7, 0.9), (42, 14, 0, 0))
+        # a straightened photo: rotated 5 degrees with the fit crop, plain and with crop and raw border too
+        yield masks.Geometry(1200, 800, orientation, rotation=(5.0, 0.0467, 0.9533, 0.0467, 0.9533))
+        yield masks.Geometry(3516, 2328, orientation, (0.1, 0.2, 0.7, 0.9), (42, 14, 0, 0),
+                             rotation=(-7.5, 0.03, 0.97, 0.05, 0.95))
 
 
 def _describe(spec, geometry):
