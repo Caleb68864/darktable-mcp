@@ -50,6 +50,19 @@ MAX_EDGE = 16384
 MAX_SHEET_IMAGES = 500
 
 
+# An XMP sidecar with an empty history (see `render`, apply_xmp=False).
+BLANK_XMP = """<?xml version="1.0" encoding="UTF-8"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 4.4.0-Exiv2">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:darktable="http://darktable.sf.net/"
+   darktable:xmp_version="5"
+   darktable:history_end="0"/>
+ </rdf:RDF>
+</x:xmpmeta>
+"""
+
+
 def render(
     raw: str | os.PathLike[str],
     out: str | os.PathLike[str],
@@ -72,14 +85,20 @@ def render(
         raise ValueError(f"max_size must be between 0 and {MAX_EDGE}")
     quality = max(1, min(int(quality), 100))
     selected_xmp = Path(xmp) if xmp is not None else Path(str(raw_path) + ".xmp")
-    if not apply_xmp or (xmp is None and not selected_xmp.is_file()):
-        selected_xmp = None
+    if apply_xmp and xmp is None and not selected_xmp.is_file():
+        selected_xmp = None  # no edit on disk: darktable-cli renders its defaults
     cli = find_cli()
     started = time.monotonic()
     temp_dir = tempfile.mkdtemp(prefix="dtmcp_render_")
     try:
         cmd = [cli, str(raw_path)]
-        if selected_xmp is not None:
+        if not apply_xmp:
+            # darktable-cli silently loads the sidecar sitting next to the photo unless it is
+            # handed one; an empty history is the only way to get the unedited rendering.
+            blank_xmp = Path(temp_dir) / "blank.xmp"
+            blank_xmp.write_text(BLANK_XMP, encoding="utf-8")
+            cmd.append(str(blank_xmp))
+        elif selected_xmp is not None:
             copied_xmp = Path(temp_dir) / "edit.xmp"
             shutil.copy2(selected_xmp, copied_xmp)
             cmd.append(str(copied_xmp))
