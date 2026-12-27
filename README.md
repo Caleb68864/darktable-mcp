@@ -268,6 +268,8 @@ darktable otherwise leaves WB at D65 and the frame goes orange).
 | `export_style` | `name`, `directory` | Export a saved style to a `.dtstyle` file to share or back up. |
 | `delete_style` | `name` | Delete a saved style by name. |
 | `copy_edit` | `from_query`, `all_selected=false`, `from_image_id=None`, `from_folder=""` | Copy the full edit from one photo (matched by filename substring) onto the current photo or the whole selection. If several photos match, nothing is changed and the `ambiguous_source` error lists `candidates`; repeat with `from_image_id` or `from_folder`. |
+| `get_edit` | `image_id=None` | Read-only: list the modules in a photo's active edit (the open photo, or any library photo by id): internal and friendly name, instance, enabled, drawn or parametric mask, whether darktable applied it automatically, whether it is technical plumbing, plus `history_end`. Shows what an edit consists of before `copy_modules`. |
+| `copy_modules` | `from_query`, `modules`, `all_selected=false`, `include_masks=true`, `from_image_id=None`, `from_folder=""`, `allow_technical=false` | Copy only the named modules (latest settings, blend settings, and the drawn shapes they use) from one photo onto the open photo or the whole selection, leaving the target's other modules alone: "copy the colour grade, not the crop or retouch". Colliding mask ids are renumbered; differing size or orientation warns. Plumbing modules (`rawprepare`, `demosaic`, `colorin`, `colorout`, `gamma`, `finalscale`) need `allow_technical`; extra module instances are refused. A batch is checked completely before anything is applied and reports each photo. |
 
 ### Preview
 

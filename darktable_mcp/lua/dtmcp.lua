@@ -914,6 +914,94 @@ function dtmcp.group_images(action, ids, all_selected)
   return encode({ error = "unknown group action: " .. tostring(action) })
 end
 
+-- ---- reading and applying edits by photo (get_edit, copy_modules) -----------
+-- The server reads a photo's XMP sidecar, builds the new edit in Python and loads it back with
+-- image:apply_sidecar. These helpers locate the files and keep the sidecars on disk current.
+
+local function file_info(img)
+  return {
+    id = img.id, filename = img.filename, path = img.path, sidecar = img.sidecar,
+    width = img.width, height = img.height, is_raw = img.is_raw, version = img.duplicate_index,
+  }
+end
+
+local function image_by_id(image_id)
+  for i = 1, #dt.database do
+    local img = dt.database[i]
+    if img.id == image_id then return img end
+  end
+  return nil
+end
+
+-- True when `img` is the photo the darkroom is showing right now (its live edit is not on disk yet).
+local function shown_in_darkroom(img)
+  if dt.gui.current_view() ~= dt.gui.views.darkroom then return false end
+  local cur = current_image()
+  return cur ~= nil and cur.id == img.id
+end
+
+-- Where to read one photo's edit: a filename `query` (like copy_edit; several matches are refused
+-- and listed) or an exact `image_id`. A photo open in the darkroom is flushed to its sidecar first.
+function dtmcp.edit_source(query, image_id, folder)
+  local matches = find_matches(query, image_id, folder)
+  local img = matches[1]
+  if not img then return encode({ error = no_match_error("photo", query, image_id, folder), code = "not_found" }) end
+  if #matches > 1 then
+    return encode({
+      error = #matches .. " photos match '" .. tostring(query) .. "'; nothing was changed. "
+        .. "Call again with from_image_id (or from_folder) to choose the source.",
+      code = "ambiguous_source", match_count = #matches, candidates = candidates_from(matches, 1),
+    })
+  end
+  local function info()
+    local result = file_info(img)
+    result.open_in_darkroom = shown_in_darkroom(img)
+    return encode(result)
+  end
+  if shown_in_darkroom(img) then return dtmcp._with_flushed_history(img, info) end
+  return info()
+end
+
+-- The lighttable selection with the files needed to read each edit (the photo open in the darkroom
+-- is flushed first). Nothing is guessed: an empty selection is an error.
+function dtmcp.selected_edit_targets()
+  local selected = dt.gui.selection()
+  if not selected or #selected == 0 then
+    return encode({ error = "no photos are selected", code = "no_selection" })
+  end
+  local function collect()
+    local out = {}
+    for _, img in ipairs(selected) do
+      local result = file_info(img)
+      result.open_in_darkroom = shown_in_darkroom(img)
+      out[#out + 1] = result
+    end
+    return encode({ count = #out, images = out })
+  end
+  for _, img in ipairs(selected) do
+    if shown_in_darkroom(img) then return dtmcp._with_flushed_history(img, collect) end
+  end
+  return collect()
+end
+
+-- Replace one photo's edit (by id) with the sidecar at `path` without opening it in the darkroom.
+-- apply_sidecar leaves the photo's own XMP stale (darktable skips that write), so rewrite it with a
+-- no-op property assignment: that release writes the sidecar and keeps later reads of it current.
+function dtmcp.apply_sidecar_to(image_id, path)
+  local img = image_by_id(image_id)
+  if not img then return encode({ error = "no photo with id " .. tostring(image_id) }) end
+  if not path or path == "" then return encode({ error = "path required" }) end
+  local function run()
+    if not img:apply_sidecar(path) then
+      return encode({ error = "darktable could not read the sidecar: " .. path })
+    end
+    img.exif_maker = img.exif_maker
+    return encode({ applied = img.filename, id = img.id })
+  end
+  if shown_in_darkroom(img) then return dtmcp._with_flushed_history(img, run) end
+  return run()
+end
+
 -- ---- sidecar round trip (drawn masks, retouch) ------------------------------
 -- The Lua API cannot draw mask shapes. The server edits a copy of the photo's XMP sidecar and
 -- loads it back with image:apply_sidecar (one undoable step in darktable).

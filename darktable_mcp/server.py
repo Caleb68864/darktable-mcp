@@ -15,6 +15,7 @@ from mcp.server.fastmcp import FastMCP, Image
 
 from . import config as config_module
 from . import controls
+from . import history
 from . import masks
 from . import overlay
 from .bridge import (
@@ -374,6 +375,225 @@ def copy_edit(from_query: str = "", all_selected: bool = False, from_image_id: i
         return {"ok": False, "error": "bad_query", "message": "query must not be empty (or pass from_image_id)"}
     return _guard(lambda: bridge.call("copy_edit", from_query, all_selected,
                                       *_trim_none(from_image_id, from_folder or None)))
+
+
+# ---- copying parts of an edit (history.py) ----
+
+def _lua_failure(reply: Any) -> dict[str, Any] | None:
+    """A tool-level failure for a Lua helper's reply that is an error (or not a table), else None."""
+    if not isinstance(reply, dict):
+        return {"ok": False, "error": "darktable_error", "message": "unexpected reply from darktable"}
+    if "error" in reply:
+        return _guard(lambda: reply)
+    return None
+
+
+def _load_sidecar(info: dict[str, Any], who: str) -> masks.Sidecar:
+    """Read and parse the sidecar darktable reported for a photo (`MaskError` when unusable)."""
+    path = Path(str(info.get("sidecar", "")))
+    if not path.is_file():
+        raise masks.MaskError(
+            "no_sidecar", f"no XMP sidecar found for {who} at {path}",
+            hint="Edits are read through sidecars. In darktable preferences > storage, set 'write sidecar file "
+                 "for each image' to 'on import' or 'after edit'.")
+    try:
+        return masks.Sidecar.parse(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise masks.MaskError("bad_sidecar", f"cannot read the sidecar of {who}: {exc}") from exc
+    except masks.MaskError as exc:
+        raise masks.MaskError(exc.code, f"{who}: {exc}", exc.hint) from exc
+
+
+def _photo_geometry(sidecar: masks.Sidecar, info: dict[str, Any]) -> masks.Geometry | None:
+    """Size and orientation of a photo for comparisons; None when they cannot be worked out."""
+    try:
+        exif = masks.read_exif_orientation(Path(str(info.get("path", ""))) / str(info.get("filename", "")))
+        return sidecar.geometry(int(info["width"]), int(info["height"]), exif)
+    except (masks.MaskError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _photo_kind(info: dict[str, Any]) -> tuple[bool, int, int]:
+    return bool(info.get("is_raw")), int(info.get("width") or 0), int(info.get("height") or 0)
+
+
+@mcp.tool()
+def get_edit(image_id: int | None = None) -> dict[str, Any]:
+    """Describe what a photo's edit consists of: the modules in its active history. Read-only.
+
+    Without `image_id` it describes the photo open in the darkroom (its live edit is saved first);
+    with `image_id` (from `search_images`, `list_collection`, ...) any library photo, which needs its
+    XMP sidecar on disk. Use it to see what an edit contains before `copy_modules` copies part of it,
+    or to answer "what did I do to this photo?".
+
+    Returns `history_end` (steps in effect), `history_length` and `undone_steps`, and one row per
+    module instance in stack order: `module` (darktable's internal name), `name` (the friendly name
+    other tools accept, when there is one), `instance`, `enabled`, `drawn_mask` and
+    `parametric_mask` (the module is limited to shapes / to a luminance, hue or chroma range;
+    `null` when unreadable), `automatic` (darktable applied it by itself, e.g. the scene-referred
+    defaults; `preset` names which) and `technical` (pipeline plumbing such as input/output colour
+    profile or raw preparation, which `copy_modules` refuses by default). Retouch rows carry
+    `spots`. A module with `automatic: false` and `technical: false` is the part worth copying.
+    """
+    if image_id is not None:
+        error = _bad_int(image_id, "image_id", 1, 2**31 - 1)
+        if error:
+            return error
+    try:
+        info = (bridge.call("edit_source", None, image_id, timeout=90) if image_id is not None
+                else bridge.call("sidecar_info", timeout=90))
+        failure = _lua_failure(info)
+        if failure:
+            return failure
+        described = history.describe_edit(_load_sidecar(info, str(info.get("filename", "the photo"))))
+        return {"ok": True, "result": {"image": info.get("filename"), "image_id": info.get("id"), **described}}
+    except masks.MaskError as exc:
+        return _mask_error(exc)
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+
+
+@mcp.tool()
+@_text_args("from_query", "from_folder")
+def copy_modules(from_query: str = "", modules: list[str] | None = None, all_selected: bool = False,
+                 include_masks: bool = True, from_image_id: int | None = None, from_folder: str = "",
+                 allow_technical: bool = False) -> dict[str, Any]:
+    """Copy only the named modules of one photo's edit onto the photo open in the darkroom, or
+    onto every photo in the lighttable selection, leaving all other modules of the target alone
+    ("copy the colour grade but not the crop or retouch"). `copy_edit` copies everything instead.
+
+    from_query / from_image_id / from_folder: the photo to copy from, resolved exactly as for
+    `copy_edit` (several matches: nothing is changed and `candidates` are listed).
+    modules: friendly names (`exposure`, `color_balance`, `filmic`, ...) or darktable internal names
+    (`colorbalancergb`, `retouch`, `crop`, ...); `get_edit` lists what the source has. Only a
+    module's base instance is copied: a source with extra instances of a named module is refused
+    (`multiple_instances`); use `copy_edit` for those.
+    all_selected: false = the photo open in the darkroom; true = every selected photo (except the
+    source). All targets are checked first and nothing is applied if any one is refused; the result
+    has one entry per photo in `results`.
+
+    Each module's latest active settings, including its blend settings, become a new history entry on
+    the target (like darktable's paste in append mode); an entry for a module the target already has
+    supersedes it. Undo works as usual for the darkroom photo.
+
+    Masks: drawn shapes a copied module uses come along. Ids are renumbered when they would collide
+    with ids already on the target (`shape_ids_renumbered`); the target's own shapes are kept.
+    `include_masks=false` copies the module without its drawn mask (a parametric mask stays);
+    `retouch` is refused then, since its spots are its whole point. Shapes are stored in the
+    unprocessed image's coordinates, so they land in the same place on a same-size, same-orientation
+    frame (a burst); if the photos differ in size or orientation a warning says so and nothing is
+    remapped, so check with `get_preview`. Modules that use another module's raster mask are refused.
+
+    Refused without `allow_technical=true`: `rawprepare`, `demosaic`, `colorin`, `colorout`, `gamma`,
+    `finalscale` -- plumbing tied to one file's sensor and profiles. Even with it they are only
+    copied between photos of the same kind (raw or not) and pixel size. Geometry modules (`flip`,
+    `crop`, `ashift`, `lens`, `liquify`, ...) are allowed when you name them; they are tied to the
+    frame, so differing photos produce a warning.
+
+    The source is read from its XMP sidecar (a source open in the darkroom is saved first), the
+    result goes in through darktable's own sidecar import, and the target's sidecar is rewritten.
+    """
+    if from_image_id is not None:
+        error = _bad_int(from_image_id, "from_image_id", 1, 2**31 - 1)
+        if error:
+            return error
+    elif not from_query.strip():
+        return {"ok": False, "error": "bad_query", "message": "query must not be empty (or pass from_image_id)"}
+    if not isinstance(modules, list) or not 1 <= len(modules) <= 40:
+        return {"ok": False, "error": "bad_modules", "message": "modules must be a list of 1 to 40 module names"}
+    operations: list[str] = []
+    for module in modules:
+        operation, error = _operation(module)
+        if error:
+            return error
+        if operation not in operations:
+            operations.append(operation)
+    for name, value in (("all_selected", all_selected), ("include_masks", include_masks),
+                        ("allow_technical", allow_technical)):
+        if not isinstance(value, bool):
+            return {"ok": False, "error": "bad_flag", "message": f"{name} must be a boolean"}
+    try:
+        info = bridge.call("edit_source", *_trim_none(from_query or None, from_image_id, from_folder or None),
+                           timeout=90)
+        failure = _lua_failure(info)
+        if failure:
+            return failure
+        source_name = str(info.get("filename", "the source photo"))
+        source = _load_sidecar(info, f"source photo {source_name}")
+        history.select_items(source, operations, allow_technical)   # refuse early, before touching a target
+        source_geometry = _photo_geometry(source, info)
+
+        def merge(target: masks.Sidecar, target_info: dict[str, Any], geometry: masks.Geometry | None
+                  ) -> dict[str, Any]:
+            if target_info.get("id") == info.get("id"):
+                raise masks.MaskError("same_photo", "the source and the target are the same photo",
+                                      hint="Open or select a different photo to copy onto.")
+            history.check_technical_fit(operations, allow_technical, _photo_kind(info), _photo_kind(target_info))
+            result = history.copy_modules(
+                source, target, operations, include_masks=include_masks, allow_technical=allow_technical,
+                source_geometry=source_geometry, target_geometry=geometry or _photo_geometry(target, target_info))
+            result["source"] = source_name
+            return result
+
+        if not all_selected:
+            return _sidecar_edit(lambda sidecar, geometry, target_info: merge(sidecar, target_info, geometry),
+                                 with_info=True)
+        return _copy_modules_to_selection(info, merge)
+    except masks.MaskError as exc:
+        return _mask_error(exc)
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+
+
+def _copy_modules_to_selection(source_info: dict[str, Any], merge) -> dict[str, Any]:
+    """Build every selected photo's new edit first, then apply them; report each photo."""
+    reply = bridge.call("selected_edit_targets", timeout=90)
+    failure = _lua_failure(reply)
+    if failure:
+        return failure
+    prepared: list[tuple[dict[str, Any], masks.Sidecar, dict[str, Any]]] = []
+    results: list[dict[str, Any]] = []
+    for target_info in reply.get("images", []):
+        name = str(target_info.get("filename"))
+        if target_info.get("id") == source_info.get("id"):
+            results.append({"image": name, "id": target_info.get("id"), "ok": True, "skipped": "this is the source"})
+            continue
+        try:
+            sidecar = _load_sidecar(target_info, name)
+            prepared.append((target_info, sidecar, merge(sidecar, target_info, _photo_geometry(sidecar, target_info))))
+        except masks.MaskError as exc:
+            payload = _mask_error(exc)
+            payload.update(message=f"{name}: {exc}", image=name, id=target_info.get("id"), results=results,
+                           nothing_applied=True)
+            return payload
+    if not prepared:
+        return {"ok": False, "error": "no_target", "message": "the selection contains only the source photo"}
+    for target_info, sidecar, report in prepared:
+        row: dict[str, Any] = {"image": target_info.get("filename"), "id": target_info.get("id"), **report}
+        fd, tmp = tempfile.mkstemp(suffix=".xmp", prefix="dtmcp_copy_")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(sidecar.to_text())
+            applied = bridge.call("apply_sidecar_to", target_info.get("id"), Path(tmp).as_posix(), timeout=90)
+        except Exception as exc:  # noqa: BLE001 - one failing photo must not hide the others
+            applied = {"error": str(exc)}
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        row["ok"] = not (isinstance(applied, dict) and applied.get("error"))
+        if not row["ok"]:
+            row["error"] = applied["error"]
+        results.append(row)
+    failed = [row for row in results if not row["ok"]]
+    applied = [row for row in results if row["ok"] and "skipped" not in row]
+    summary = {"source": source_info.get("filename"), "applied": len(applied), "failed": len(failed),
+               "results": results}
+    if failed:
+        return {"ok": False, "error": "partial_apply", "message": f"{len(failed)} of {len(results)} photos could "
+                "not be updated; the others were", "result": summary}
+    return {"ok": True, "result": summary}
 
 
 @mcp.tool()
@@ -1235,9 +1455,10 @@ def _operation(module: Any) -> tuple[str | None, dict[str, Any] | None]:
     return name, None
 
 
-def _sidecar_edit(edit, write: bool = True) -> dict[str, Any]:
+def _sidecar_edit(edit, write: bool = True, with_info: bool = False) -> dict[str, Any]:
     """Flush the open photo's edit to its sidecar, run `edit(sidecar, geometry)` on a copy and
-    load the result back into darktable as one undoable step."""
+    load the result back into darktable as one undoable step. With `with_info`, `edit` also
+    receives darktable's report on the photo (id, filename, size, is_raw) as a third argument."""
     try:
         info = bridge.call("sidecar_info", timeout=90)
         if not isinstance(info, dict) or info.get("error"):
@@ -1258,7 +1479,7 @@ def _sidecar_edit(edit, write: bool = True) -> dict[str, Any]:
             swapped = (final_w > final_h) != (width > height)
         image_path = Path(str(info.get("path", ""))) / str(info.get("filename", ""))
         geometry = sidecar.geometry(width, height, masks.read_exif_orientation(image_path), swapped)
-        result = edit(sidecar, geometry)
+        result = edit(sidecar, geometry, info) if with_info else edit(sidecar, geometry)
         if write:
             fd, tmp = tempfile.mkstemp(suffix=".xmp", prefix="dtmcp_masks_")
             try:

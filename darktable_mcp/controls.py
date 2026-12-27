@@ -231,6 +231,16 @@ pass `all_selected=true` to act on the whole lighttable selection (see `get_sele
   saves one; `delete_style` removes one.
 - `copy_edit(from_query, all_selected)` — copy the entire edit from one photo onto the current
   photo or the whole selection. Great for applying one good edit to a burst of similar shots.
+- `get_edit(image_id)` — what a photo's edit consists of (modules, masks, which were applied
+  automatically). Call it on the source before copying part of an edit.
+- `copy_modules(from_query | from_image_id, modules, all_selected, include_masks)` — copy only the
+  named modules (e.g. `["color_balance", "exposure"]`) onto the current photo or the selection and
+  leave the rest of the target's edit alone. Drawn masks and retouch spots come along; they keep
+  their place on same-size frames of a burst, and a `warnings` entry says when the frames differ.
+- `copy_modules` refuses `rawprepare`/`demosaic`/`colorin`/`colorout`/`gamma` unless
+  `allow_technical=true`, and a source with extra instances of a module; use `copy_edit` for those.
+  With `all_selected=true` check `results` for each photo, then `get_preview` on one of them.
+- To copy "the grade but not the retouch": `get_edit` the source, then name only the grade modules.
 
 ## Workflow tips
 - Call `open_in_darkroom` first so the user sees the photo. Confirm with `get_current_image`.
