@@ -156,6 +156,11 @@ fine-tuning.
 Coordinates are fractions of the image `get_preview` returns: x 0 = left, 1 = right; y 0 = top,
 1 = bottom. Sizes (radius, feather) are fractions of the image width. Look at a fresh preview
 before placing anything, and again afterwards to confirm it landed.
+- Workflow: `get_preview(grid=true)` and read positions off the labelled lines; then zoom with
+  `get_preview(grid=true, region=[x0, y0, x1, y1])` to hunt for small defects and to place small
+  shapes (the labels stay in full-photo coordinates, so pass them straight to the tools); place
+  the mask or spots; finally `get_preview(show_masks=true)` outlines every mask and spot with its
+  module name (heal/clone spots show their source) so you can check it before telling the user.
 - `add_mask(module, shapes)` restricts one module to drawn shapes. The module has to be part of the
   edit first, so the order is: set the control (e.g. `set_control("exposure", 0.7)`), then mask it.
   The control then applies only inside the shapes (`invert=true`: only outside).

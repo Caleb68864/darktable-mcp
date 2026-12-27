@@ -273,13 +273,14 @@ darktable otherwise leaves WB at D65 and the frame goes orange).
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `get_preview` | `max_size=1024` | Render the current darkroom edit to a JPEG (long edge capped at `max_size`, 64–4096) so Claude can **see** the result. |
+| `get_preview` | `max_size=1024`, `grid=false`, `region=null`, `show_masks=false` | Render the current darkroom edit to a JPEG (long edge capped at `max_size`, 64–4096) so Claude can **see** the result. Aids for placing masks and retouch spots: `grid` overlays a labelled coordinate grid, `region=[x0, y0, x1, y1]` returns an enlarged crop (grid labels stay in full-photo coordinates), `show_masks` outlines existing masks and retouch spots by module name. |
 
 ### Local edits: masks and retouch
 
 Positions are fractions of the photo as `get_preview` shows it (x: 0 left → 1 right, y: 0 top → 1
 bottom); sizes are fractions of its width. Orientation, crop and the raw sensor border are
-accounted for.
+accounted for. To place shapes accurately: `get_preview(grid=true)`, zoom into small areas with
+`region`, then check with `show_masks=true`.
 
 | Tool | Parameters | Description |
 |---|---|---|

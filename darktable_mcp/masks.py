@@ -343,8 +343,28 @@ def _wrap_degrees(value: float) -> float:
     return value
 
 
+def _angle_to_display(mask_degrees: float, geometry: Geometry) -> float:
+    """The inverse of `Geometry.angle_to_mask`: a stored angle as an on-screen angle."""
+    a = math.radians(mask_degrees)
+    dx, dy = math.cos(a), math.sin(a)
+    if geometry.orientation & _FLIP_Y:
+        dy = -dy
+    if geometry.orientation & _FLIP_X:
+        dx = -dx
+    if geometry.orientation & _SWAP_XY:
+        dx, dy = dy, dx
+    return math.degrees(math.atan2(dy, dx))
+
+
 def describe_form(form: Form, geometry: Geometry | None) -> dict[str, Any]:
-    """A readable summary of a stored shape, in displayed-photo fractions when possible."""
+    """A readable summary of a stored shape, in displayed-photo fractions when possible.
+
+    Everything reported is the exact inverse of what `build_shape` accepts, so
+    `describe_form(build_shape(spec))` gives back `spec`: circles report x, y, radius; ellipses
+    x, y, radius_x, radius_y and rotation (degrees, equivalent modulo 180, reported in -90..90);
+    polygons their `points`; gradients x, y and the on-screen `rotation` (0..360) plus
+    `softness`. Clone/heal spots add `source_x` / `source_y`.
+    """
     info: dict[str, Any] = {"id": form.id, "name": form.name, "type": form.kind}
     if geometry is None or form.is_group:
         return info
@@ -352,12 +372,25 @@ def describe_form(form: Form, geometry: Geometry | None) -> dict[str, Any]:
         if form.type & TYPE_CIRCLE:
             cx, cy, radius, _border = struct.unpack_from("<4f", form.points)
             info["radius"] = round(geometry.length_to_display(radius), 4)
-        elif form.type & (TYPE_ELLIPSE | TYPE_GRADIENT):
-            cx, cy = struct.unpack_from("<2f", form.points)
+        elif form.type & TYPE_ELLIPSE:
+            cx, cy, radius_x, radius_y, rotation = struct.unpack_from("<5f", form.points)
+            info["radius_x"] = round(geometry.length_to_display(radius_x), 4)
+            info["radius_y"] = round(geometry.length_to_display(radius_y), 4)
+            turn = round(math.fmod(_angle_to_display(rotation, geometry), 180.0), 2)
+            info["rotation"] = turn - 180.0 if turn > 90.0 else turn + 180.0 if turn <= -90.0 else turn
+        elif form.type & TYPE_GRADIENT:
+            cx, cy, rotation, softness = struct.unpack_from("<4f", form.points)
+            info["rotation"] = round(_angle_to_display(90.0 - rotation, geometry), 2) % 360.0
+            info["softness"] = round(softness, 4)
+        elif form.type & TYPE_PATH:
+            nodes = [struct.unpack_from("<2f", form.points, 36 * i) for i in range(form.count)]
+            info["points"] = [[round(v, 4) for v in geometry.to_display(px, py)] for px, py in nodes]
+            cx = cy = None
         else:
             return info
-        x, y = geometry.to_display(cx, cy)
-        info["x"], info["y"] = round(x, 4), round(y, 4)
+        if cx is not None:
+            x, y = geometry.to_display(cx, cy)
+            info["x"], info["y"] = round(x, 4), round(y, 4)
         if form.type & TYPE_CLONE:
             sx, sy = geometry.to_display(*struct.unpack("<2f", form.source[:8]))
             info["source_x"], info["source_y"] = round(sx, 4), round(sy, 4)

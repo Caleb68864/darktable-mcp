@@ -16,6 +16,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from . import config as config_module
 from . import controls
 from . import masks
+from . import overlay
 from .bridge import (
     Bridge,
     DarktableError,
@@ -365,26 +366,53 @@ def create_style_from_current(name: str, description: str = "") -> dict[str, Any
 
 
 @mcp.tool()
-def get_preview(max_size: int = 1024) -> Image:
+def get_preview(max_size: int = 1024, grid: bool = False, region: list[float] | None = None,
+                show_masks: bool = False) -> Image:
     """Render the current darkroom edit to an image so you can SEE the result.
 
     Returns a JPEG of the photo with all current edits applied (long edge capped at `max_size`).
     Call this after making changes to check how the photo looks, then decide what to adjust next.
     Raises with a clear message if darktable is not running or no photo is open.
+
+    Aids for placing masks and retouch spots (`add_mask`, `retouch`), which take positions as
+    fractions of the full photo (x 0 = left, 1 = right; y 0 = top, 1 = bottom):
+    - `grid=true` draws lines every 0.1 with labels (0.1 ... 0.9) along the top edge (x) and the
+      left edge (y). Read a position off the grid instead of guessing it.
+    - `region=[x0, y0, x1, y1]` returns only that part of the photo (fractions of the full photo,
+      each side at least 0.02), enlarged to about `max_size` on its long edge (up to the 4096
+      render limit). Use it to find small defects (dust, blemishes) and to place small shapes.
+      With `grid=true` the labels stay in FULL-photo coordinates (finer lines, e.g. every 0.05,
+      0.02 or 0.01, the smaller the region), so what you read there can be passed straight to
+      `add_mask`/`retouch`.
+    - `show_masks=true` outlines the existing drawn masks and retouch spots, each labelled with
+      its module name; heal/clone spots also get a cross at the source with a line to the spot,
+      and gradients an arrow pointing the way the mask fades out. Use it to verify placement.
+    Bad arguments raise an error that says what to fix.
     """
     if _bad_int(max_size, "max_size", 64, 4096, clamp=True):
         raise ValueError("max_size must be an integer")
     max_size = max(64, min(max_size, 4096))  # keep previews sane and fast
+    if not isinstance(grid, bool) or not isinstance(show_masks, bool):
+        raise ValueError("grid and show_masks must be true or false")
+    box = overlay.validate_region(region) if region is not None else None
+    if box is None and not grid and not show_masks:
+        return Image(data=_render_preview(max_size), format="jpeg")
+    modules = _preview_masks() if show_masks else []
+    return Image(data=_annotated_preview(max_size, grid, box, modules), format="jpeg")
+
+
+def _render_preview(size: int) -> bytes:
+    """Ask darktable for a JPEG of the current edit, `size` px on the long edge."""
     fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="dtmcp_preview_")
     os.close(fd)
     try:
-        result = bridge.call("export_preview", Path(tmp).as_posix(), max_size, timeout=90)
+        result = bridge.call("export_preview", Path(tmp).as_posix(), size, timeout=90)
         if isinstance(result, dict) and result.get("error"):
             raise RuntimeError(f"could not render preview: {result['error']}")
         data = Path(tmp).read_bytes()
         if not data:
             raise RuntimeError("preview render produced no image data")
-        return Image(data=data, format="jpeg")
+        return data
     except DarktableError as exc:
         # get_preview must return an Image; turn bridge errors into a clear raised message.
         hint = getattr(exc, "hint", "")
@@ -394,6 +422,42 @@ def get_preview(max_size: int = 1024) -> Image:
             os.remove(tmp)
         except OSError:
             pass
+
+
+def _preview_masks() -> list[dict[str, Any]]:
+    """The drawn masks and retouch spots of the open photo, as `masks.list_masks` reports them."""
+    reply = _sidecar_edit(masks.list_masks, write=False)
+    if reply.get("ok"):
+        return reply["result"].get("modules", [])
+    if reply.get("error") == "bad_sidecar" and "no darktable edit history" in str(reply.get("message")):
+        return []  # an unedited photo has no masks
+    hint = f" — {reply['hint']}" if reply.get("hint") else ""
+    raise RuntimeError(f"could not read the drawn masks for show_masks: {reply.get('message')}{hint}")
+
+
+def _annotated_preview(max_size: int, grid: bool, box: overlay.Region | None,
+                       modules: list[dict[str, Any]]) -> bytes:
+    import io
+    from PIL import Image as PILImage
+
+    region = box or overlay.FULL
+    size = overlay.render_size_for(region, max_size) if box else max_size
+    picture = PILImage.open(io.BytesIO(_render_preview(size)))
+    picture.load()
+    if box:
+        wanted = overlay.corrected_render_size(region, max_size, *picture.size)
+        if wanted > max(picture.size) * 1.1 and max(picture.size) >= size * 0.95:
+            picture = PILImage.open(io.BytesIO(_render_preview(wanted)))  # aspect needed more pixels
+            picture.load()
+        picture = overlay.crop_region(picture, region, max_size)
+    picture = picture.convert("RGB")
+    if grid:
+        picture = overlay.draw_grid(picture, region)
+    if modules:
+        picture = overlay.draw_masks(picture, modules, region)
+    out = io.BytesIO()
+    picture.save(out, format="JPEG", quality=90)
+    return out.getvalue()
 
 
 @mcp.tool()
