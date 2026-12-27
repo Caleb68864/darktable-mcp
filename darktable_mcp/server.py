@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -14,6 +15,7 @@ from mcp.server.fastmcp import FastMCP, Image
 
 from . import config as config_module
 from . import controls
+from . import masks
 from .bridge import (
     Bridge,
     DarktableError,
@@ -844,6 +846,153 @@ def contact_sheet(paths_or_folder: str | list[str], columns: int = 6) -> Image:
         buffer = io.BytesIO()
         canvas.save(buffer, format="JPEG")
         return Image(data=buffer.getvalue(), format="jpeg")
+
+
+# ---- drawn masks and retouch (sidecar round trip) -----------------------------------------
+
+_OPERATION_NAME = re.compile(r"[a-z0-9_]{1,32}")
+
+
+def _mask_error(exc: masks.MaskError) -> dict[str, Any]:
+    payload = {"ok": False, "error": exc.code, "message": str(exc)}
+    if exc.hint:
+        payload["hint"] = exc.hint
+    return payload
+
+
+def _operation(module: Any) -> tuple[str | None, dict[str, Any] | None]:
+    """Resolve a friendly module name (or darktable's internal one) to the internal name."""
+    error = _bad_text(module, "module", 64, required=True)
+    if error:
+        return None, error
+    name = module.strip().lower()
+    name = controls.MODULES.get(name, name)
+    if not _OPERATION_NAME.fullmatch(name):
+        return None, {"ok": False, "error": "unknown_module",
+                      "message": f"'{module}' is not a module name. Friendly names: {sorted(controls.MODULES)}; "
+                                 "darktable's internal names (e.g. 'exposure', 'colorbalancergb') also work."}
+    return name, None
+
+
+def _sidecar_edit(edit, write: bool = True) -> dict[str, Any]:
+    """Flush the open photo's edit to its sidecar, run `edit(sidecar, geometry)` on a copy and
+    load the result back into darktable as one undoable step."""
+    try:
+        info = bridge.call("sidecar_info", timeout=90)
+        if not isinstance(info, dict) or info.get("error"):
+            message = info.get("error") if isinstance(info, dict) else "unexpected reply from darktable"
+            return {"ok": False, "error": "darktable_error", "message": message}
+        sidecar_path = Path(str(info.get("sidecar", "")))
+        if not sidecar_path.is_file():
+            return {"ok": False, "error": "no_sidecar", "message": f"no XMP sidecar found at {sidecar_path}",
+                    "hint": "Masks are written through the sidecar. In darktable preferences > storage, set "
+                            "'write sidecar file for each image' to 'on import' or 'after edit'."}
+        sidecar = masks.Sidecar.parse(sidecar_path.read_text(encoding="utf-8"))
+        width, height = int(info.get("width") or 0), int(info.get("height") or 0)
+        if width <= 0 or height <= 0:
+            return {"ok": False, "error": "darktable_error", "message": "darktable did not report the image size"}
+        final_w, final_h = int(info.get("final_width") or 0), int(info.get("final_height") or 0)
+        swapped = None
+        if final_w > 0 and final_h > 0 and width != height and final_w != final_h:
+            swapped = (final_w > final_h) != (width > height)
+        image_path = Path(str(info.get("path", ""))) / str(info.get("filename", ""))
+        geometry = sidecar.geometry(width, height, masks.read_exif_orientation(image_path), swapped)
+        result = edit(sidecar, geometry)
+        if write:
+            fd, tmp = tempfile.mkstemp(suffix=".xmp", prefix="dtmcp_masks_")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(sidecar.to_text())
+                applied = bridge.call("apply_sidecar", Path(tmp).as_posix(), timeout=90)
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            if isinstance(applied, dict) and applied.get("error"):
+                return {"ok": False, "error": "darktable_error", "message": applied["error"]}
+        result["image"] = info.get("filename")
+        return {"ok": True, "result": result}
+    except masks.MaskError as exc:
+        return _mask_error(exc)
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+
+
+@mcp.tool()
+def add_mask(module: str, shapes: list[dict], invert: bool = False, replace: bool = False) -> dict[str, Any]:
+    """Limit a module's effect to drawn shapes on the photo open in the darkroom (a local edit).
+
+    Positions are fractions of the photo as shown by `get_preview`: x 0 = left edge, 1 = right;
+    y 0 = top, 1 = bottom. Sizes (radius, feather) are fractions of the photo's width.
+    Each shape is an object:
+    - {"type": "circle", "x": 0.5, "y": 0.4, "radius": 0.1}
+    - {"type": "ellipse", "x": .., "y": .., "radius_x": 0.2, "radius_y": 0.1, "rotation": 0}
+      (rotation in degrees, clockwise)
+    - {"type": "polygon", "points": [[x, y], [x, y], [x, y], ...]}  (straight edges, 3+ points)
+    - {"type": "gradient", "x": 0.5, "y": 0.4, "rotation": 90, "softness": 0.5}
+      The line passes through (x, y); the mask fades out towards `rotation` (0 = right,
+      90 = down, 180 = left, 270 = up). 90 covers everything above the line (a sky);
+      270 covers everything below it (a foreground).
+    Optional on every shape: "feather" (soft edge width, default 0.02), "opacity" (0..1) and
+    "combine" ("union" default, "intersection", "difference", "exclusion") for the 2nd+ shape.
+
+    `module` is the module to restrict, e.g. "exposure", "color_balance", "shadows_highlights"
+    (darktable's internal names also work). The module must already be part of the edit: set one
+    of its controls first, then mask it. `invert=true` applies the module everywhere except the
+    shapes. `replace=true` discards the module's existing mask instead of adding to it.
+    Always call `get_preview` afterwards to check the mask landed where intended.
+    """
+    operation, error = _operation(module)
+    if error:
+        return error
+    if not isinstance(invert, bool) or not isinstance(replace, bool):
+        return {"ok": False, "error": "bad_flag", "message": "invert and replace must be booleans"}
+    return _sidecar_edit(lambda sidecar, geometry: masks.add_mask(
+        sidecar, operation, shapes, geometry, invert=invert, replace_existing=replace))
+
+
+@mcp.tool()
+def clear_mask(module: str) -> dict[str, Any]:
+    """Remove the drawn mask from a module so it affects the whole photo again.
+
+    Use module "retouch" to remove every retouch spot."""
+    operation, error = _operation(module)
+    if error:
+        return error
+    return _sidecar_edit(lambda sidecar, _geometry: masks.clear_mask(sidecar, operation))
+
+
+@mcp.tool()
+def list_masks() -> dict[str, Any]:
+    """List the modules that carry drawn masks (and retouch spots) on the open photo, with each
+    shape's position in the same 0..1 preview coordinates `add_mask` uses."""
+    return _sidecar_edit(masks.list_masks, write=False)
+
+
+@mcp.tool()
+def retouch(spots: list[dict], replace: bool = False) -> dict[str, Any]:
+    """Remove blemishes, dust spots or distractions with darktable's retouch module.
+
+    Each spot is a shape (same coordinates as `add_mask`: fractions of the `get_preview` image,
+    sizes as fractions of its width) plus a mode:
+    - {"x": 0.42, "y": 0.31, "radius": 0.015, "mode": "heal"}
+    - {"x": .., "y": .., "radius": .., "mode": "clone", "source_x": 0.5, "source_y": 0.3}
+    - {"type": "ellipse" | "polygon", ...} work too (not gradient).
+    Modes: "heal" (default; copies texture from the source and blends tone and color to match
+    the surroundings — best for skin, sky, dust), "clone" (exact copy of the source area),
+    "blur" (softens; optional "blur_radius" 0.1-200), "fill" (flat fill; optional
+    "fill_color": [r, g, b] 0..1 and "fill_brightness" -1..1).
+    For heal and clone, `source_x`/`source_y` is where the replacement pixels come from: pick a
+    clean area of similar texture and lighting close to the spot. If omitted, a point just
+    beside the spot is used (reported back) — check it does not contain another object.
+    Make the radius slightly larger than the defect. Spots add to existing ones unless
+    `replace=true`. Call `get_preview` afterwards to check; `clear_mask("retouch")` removes all.
+    """
+    if not isinstance(replace, bool):
+        return {"ok": False, "error": "bad_flag", "message": "replace must be a boolean"}
+    return _sidecar_edit(lambda sidecar, geometry: masks.add_retouch(
+        sidecar, spots, geometry, replace_existing=replace))
 
 
 @mcp.tool()

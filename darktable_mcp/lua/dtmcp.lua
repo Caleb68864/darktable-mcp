@@ -598,4 +598,34 @@ function dtmcp.flush_history()
   end)
 end
 
+-- ---- sidecar round trip (drawn masks, retouch) ------------------------------
+-- The Lua API cannot draw mask shapes. The server edits a copy of the photo's XMP sidecar and
+-- loads it back with image:apply_sidecar (one undoable step in darktable).
+
+-- Flush the live edit to disk and report where the sidecar is, plus the sizes needed to place masks.
+function dtmcp.sidecar_info()
+  local img = current_image()
+  if not img then return encode({ error = "no image open in the darkroom" }) end
+  return dtmcp._with_flushed_history(img, function()
+    return encode({
+      sidecar = img.sidecar, path = img.path, filename = img.filename, id = img.id,
+      width = img.width, height = img.height,
+      final_width = img.final_width, final_height = img.final_height,
+      is_raw = img.is_raw,
+    })
+  end)
+end
+
+-- Replace the current photo's edit with the one in the sidecar at `path`, then show it again.
+function dtmcp.apply_sidecar(path)
+  local img = current_image()
+  if not img then return encode({ error = "no image open in the darkroom" }) end
+  if not path or path == "" then return encode({ error = "path required" }) end
+  return dtmcp._with_flushed_history(img, function()
+    local applied = img:apply_sidecar(path)
+    if not applied then return encode({ error = "darktable could not read the sidecar: " .. path }) end
+    return encode({ applied = img.filename })
+  end)
+end
+
 return "dtmcp loaded"

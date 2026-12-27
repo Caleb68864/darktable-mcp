@@ -52,6 +52,9 @@ checking its own `get_preview` along the way.
   from the live pipeline, so Claude has a rich palette of looks to reach for.
 - **Full library organizing.** Star ratings, color labels, keyword tags, metadata
   (title/creator/…), read-only EXIF, and GPS geotagging.
+- **Local edits.** Drawn masks (circle, ellipse, polygon, gradient) restrict any module to part
+  of the photo — brighten a face, darken a sky — and `retouch` heals or clones away blemishes and
+  dust spots.
 - **Batch over a selection.** Most organizing tools and `apply_style` accept `all_selected=true`
   to act on the entire lighttable selection at once. `copy_edit` clones one good edit onto a burst.
 - **Real exports.** Write the edited photo out to a genuine JPEG / PNG / TIFF at full or capped
@@ -271,6 +274,26 @@ darktable otherwise leaves WB at D65 and the frame goes orange).
 | Tool | Parameters | Description |
 |---|---|---|
 | `get_preview` | `max_size=1024` | Render the current darkroom edit to a JPEG (long edge capped at `max_size`, 64–4096) so Claude can **see** the result. |
+
+### Local edits: masks and retouch
+
+Positions are fractions of the photo as `get_preview` shows it (x: 0 left → 1 right, y: 0 top → 1
+bottom); sizes are fractions of its width. Orientation, crop and the raw sensor border are
+accounted for.
+
+| Tool | Parameters | Description |
+|---|---|---|
+| `add_mask` | `module`, `shapes`, `invert=false`, `replace=false` | Limit a module (e.g. `exposure`, `color_balance`) to drawn shapes: `circle`, `ellipse`, `polygon` or `gradient`, each with optional `feather`, `opacity` and `combine`. The module must already be part of the edit. |
+| `clear_mask` | `module` | Remove a module's drawn mask. `clear_mask("retouch")` removes every retouch spot. |
+| `list_masks` | — | List modules that carry drawn masks or retouch spots, with shape positions. |
+| `retouch` | `spots`, `replace=false` | Remove blemishes, dust and distractions: each spot is a circle/ellipse/polygon with `mode` `heal` (default), `clone`, `blur` or `fill`, and an optional `source_x`/`source_y`. |
+
+darktable's Lua API cannot draw shapes, so these tools edit a copy of the photo's XMP sidecar and
+load it back into the live session (one undo step in darktable). This needs darktable's "write
+sidecar file for each image" preference left on (the default), and is verified against darktable
+5.6.0's formats — other versions are refused with `unsupported_version` rather than guessed at.
+With rotate-and-perspective or lens correction active, positions are approximate and the tools say
+so in `warnings`.
 
 ### Organizing
 

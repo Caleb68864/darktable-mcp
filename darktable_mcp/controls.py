@@ -152,6 +152,32 @@ fine-tuning.
   loop: make a change, call `get_preview`, judge it, then decide the next nudge — rather than
   editing blind. Especially call it before telling the user something looks a certain way.
 
+## Local edits: masks and retouch
+Coordinates are fractions of the image `get_preview` returns: x 0 = left, 1 = right; y 0 = top,
+1 = bottom. Sizes (radius, feather) are fractions of the image width. Look at a fresh preview
+before placing anything, and again afterwards to confirm it landed.
+- `add_mask(module, shapes)` restricts one module to drawn shapes. The module has to be part of the
+  edit first, so the order is: set the control (e.g. `set_control("exposure", 0.7)`), then mask it.
+  The control then applies only inside the shapes (`invert=true`: only outside).
+  - Darken or cool a sky: gradient `{"type": "gradient", "x": 0.5, "y": <horizon>, "rotation": 90}`
+    covers everything above the line. `rotation` 270 covers the foreground instead.
+  - Brighten a face or subject: an ellipse over it with a generous `feather` (0.05-0.1) so the edge
+    does not show. Hard edges (feather near 0) are almost never what you want.
+  - Irregular area: a `polygon` of 4-12 points traced around it.
+  - A module carries one mask. A second `add_mask` on the same module adds shapes to it
+    (`"combine": "difference"` cuts a shape out); `replace=true` starts over.
+  - A masked module is still one module: to brighten the subject AND darken the sky you need two
+    different modules (e.g. `exposure` for one, `shadows_highlights` or `color_balance` for the
+    other).
+- `retouch(spots)` removes small defects. Use `heal` for skin, sky and dust (it matches tone);
+  `clone` when an exact copy is needed. Radius slightly larger than the defect. Give
+  `source_x`/`source_y` in a clean area of similar texture nearby; the default is just beside the
+  spot. Several spots in one call is cheaper than one call each.
+- `list_masks` shows what is in place; `clear_mask(module)` removes a mask
+  (`clear_mask("retouch")` removes all spots).
+- If a result includes `warnings` (rotate/perspective or lens correction active), positions are
+  approximate: verify with `get_preview` and adjust.
+
 ## Organizing photos (not editing)
 Beyond editing, you can manage the library. These act on the current darkroom photo by default;
 pass `all_selected=true` to act on the whole lighttable selection (see `get_selection`).
