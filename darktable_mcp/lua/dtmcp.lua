@@ -64,6 +64,27 @@ function dtmcp._wait_ready()
   dt.control.sleep(80)
 end
 
+-- Which image the darkroom last finished loading (set by darktable's "darkroom-image-loaded" event).
+dtmcp._shown = nil
+if dt.register_event then
+  dt.register_event("dtmcp-darkroom-shown", "darkroom-image-loaded", function(_, clean, image)
+    if clean and image then dtmcp._shown = image.id end
+  end)
+end
+
+-- After switching to the darkroom view with `img` selected, make sure `img` is what it shows. The
+-- switch itself loads the selected image; loading it a second time with display_image() right
+-- behind it crashed darktable 5.6.0 whenever the edit has extra module instances (the first load
+-- focuses an instance that the second load frees: use after free in dt_iop_request_focus). So wait
+-- for the load that is under way, and only fall back to display_image() if it never arrives.
+function dtmcp._show_after_switch(img)
+  for _ = 1, 100 do
+    if dtmcp._shown == img.id then return end
+    dt.control.sleep(50)
+  end
+  dt.gui.views.darkroom.display_image(img)
+end
+
 -- Safe dispatcher: the Python bridge calls dtmcp._call("name", ...). Any Lua error inside a
 -- helper is caught and returned as a structured {"error": ...} JSON string, so the client always
 -- gets something diagnosable instead of a raw DBus LuaError.
@@ -252,9 +273,10 @@ function dtmcp.open_in_darkroom(query, image_id, folder)
   if dt.gui.current_view() == darkroom then
     darkroom.display_image(img)
   else
+    dtmcp._shown = nil
     dt.gui.current_view(darkroom)  -- explicit setter: reliably switches view (display_image alone isn't)
     dtmcp._wait_ready()
-    darkroom.display_image(img)
+    dtmcp._show_after_switch(img)
   end
   dtmcp._current = img
   -- The view switch + image load is asynchronous; wait until darkroom is active AND the
@@ -310,25 +332,30 @@ local function ensure_darkroom()
   return nil
 end
 
-local function set_control_value(control, value)
+-- `position` addresses an extra module instance: darktable's action system counts the instances of
+-- a module in pipeline order, from 1 (0 = the preferred instance, which is what every caller but
+-- set_control uses). A position past the last instance silently lands on another one, so the caller
+-- (server.py) works the position out from the sidecar and has checked that the instance exists.
+local function set_control_value(control, value, position)
   local path = CONTROLS[control]
   if not path then return { ok = false, path = nil, error = "unknown control: " .. tostring(control) } end
+  position = tonumber(position) or 0
   -- gsub returns (string, count): bind to a local so the count isn't passed as an extra arg.
   local module = path:gsub("/[^/]*$", "")
-  dt.gui.action(module, 0, "enable", "on", 1)  -- form validated live on 5.6.2
-  dt.gui.action(path, 0, "value", "set", value)
-  local readback = dt.gui.action(path, 0, "value", "", 0)
+  dt.gui.action(module, position, "enable", "on", 1)  -- form validated live on 5.6.2
+  dt.gui.action(path, position, "value", "set", value)
+  local readback = dt.gui.action(path, position, "value", "", 0)
   if type(readback) ~= "number" or readback ~= readback then
     return { ok = false, path = path, readback = nil, error = "control readback was nil or invalid" }
   end
   return { ok = true, path = path, readback = readback }
 end
 
-function dtmcp.set_control(control, value)
+function dtmcp.set_control(control, value, position)
   local err = ensure_darkroom()
   if err then return encode({ error = err }) end
   dtmcp._wait_ready()
-  local result = set_control_value(control and control:lower() or "", tonumber(value))
+  local result = set_control_value(control and control:lower() or "", tonumber(value), position)
   if not result.ok then return encode({ error = result.error, where = "set_control" }) end
   return encode(result)
 end
@@ -509,9 +536,10 @@ function dtmcp._with_flushed_history(img, fn)
   dt.control.sleep(150)
   local ok, res = pcall(fn)
   dt.gui.selection({ img })
+  dtmcp._shown = nil
   dt.gui.current_view(darkroom)
   dtmcp._wait_ready()
-  darkroom.display_image(img)
+  dtmcp._show_after_switch(img)
   dtmcp._wait_ready()
   if not ok then error(res) end
   return res

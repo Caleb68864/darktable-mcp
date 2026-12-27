@@ -213,6 +213,27 @@ def _number(shape: dict[str, Any], key: str) -> float | None:
     return float(value)
 
 
+def _smooth_outline(corners: list[tuple[float, float]], steps: int = 16) -> list[tuple[float, float]]:
+    """Sample the closed curve darktable draws through a smooth polygon's points.
+
+    Each node's control points are those of darktable's path tool (`_path_init_ctrl_points`): the
+    Bezier form of a Catmull-Rom spline, so the curve passes through every point.
+    """
+    count = len(corners)
+    sampled: list[tuple[float, float]] = []
+    for k in range(count):
+        p0, p1 = corners[k], corners[(k + 1) % count]
+        before, after = corners[k - 1], corners[(k + 2) % count]
+        c1 = tuple(p0[i] + (p1[i] - before[i]) / 6 for i in (0, 1))   # ctrl2 of node k
+        c2 = tuple(p1[i] + (p0[i] - after[i]) / 6 for i in (0, 1))    # ctrl1 of node k+1
+        for step in range(steps):
+            t = step / steps
+            a, b, c, d = (1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t * t * (1 - t), t ** 3
+            sampled.append((a * p0[0] + b * c1[0] + c * c2[0] + d * p1[0],
+                            a * p0[1] + b * c1[1] + c * c2[1] + d * p1[1]))
+    return sampled
+
+
 def _shape_outline(shape: dict[str, Any], mapper: _Mapper, image: Image.Image
                    ) -> tuple[list[tuple[float, float]], bool, tuple[float, float] | None] | None:
     """(pixel points, closed, centre) for a shape description, or None if it lacks the keys."""
@@ -237,7 +258,10 @@ def _shape_outline(shape: dict[str, Any], mapper: _Mapper, image: Image.Image
         if not isinstance(raw, list) or len(raw) < 3:
             return None
         points = [mapper.point(float(px), float(py)) for px, py in raw]
-        return points, True, (sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points))
+        centre = (sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points))
+        if shape.get("smooth") is True:
+            points = _smooth_outline(points)
+        return points, True, centre
     if kind == "gradient":
         rotation = _number(shape, "rotation")
         if None in (x, y, rotation):
@@ -281,6 +305,8 @@ def draw_masks(image: Image.Image, modules: Sequence[dict[str, Any]], region: Re
                 continue  # entirely outside the part of the photo this image shows
             _stroke(draw, points, color, closed, width=gap)
             name = str(module.get("module", "mask"))
+            if isinstance(module.get("instance"), int) and module["instance"] > 0:
+                name += f"[{module['instance']}]"  # an extra instance: "exposure[1]"
             if len(shapes) > 1:
                 name += f" {number}"
             if module.get("inverted"):

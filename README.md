@@ -52,9 +52,10 @@ checking its own `get_preview` along the way.
   from the live pipeline, so Claude has a rich palette of looks to reach for.
 - **Full library organizing.** Star ratings, color labels, keyword tags, metadata
   (title/creator/…), read-only EXIF, and GPS geotagging.
-- **Local edits.** Drawn masks (circle, ellipse, polygon, gradient) restrict any module to part
-  of the photo — brighten a face, darken a sky — and `retouch` heals or clones away blemishes and
-  dust spots.
+- **Local edits.** Drawn masks (circle, ellipse, polygon — straight or smooth — and gradient)
+  restrict any module to part of the photo, and a module can be given extra instances, each with its
+  own mask: brighten a face *and* darken a sky with two exposure instances. `retouch` heals or clones
+  away blemishes and dust spots.
 - **Batch over a selection.** Most organizing tools and `apply_style` accept `all_selected=true`
   to act on the entire lighttable selection at once. `copy_edit` clones one good edit onto a burst.
 - **Real exports.** Write the edited photo out to a genuine JPEG / PNG / TIFF at full or capped
@@ -284,12 +285,27 @@ accounted for. To place shapes accurately: `get_preview(grid=true)`, zoom into s
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `add_mask` | `module`, `shapes`, `invert=false`, `replace=false` | Limit a module (e.g. `exposure`, `color_balance`) to drawn shapes: `circle`, `ellipse`, `polygon` or `gradient`, each with optional `feather`, `opacity` and `combine`. The module must already be part of the edit. |
-| `clear_mask` | `module`, `kind="all"` | Remove a module's mask: `kind` `all` (default), `drawn` or `parametric`. `clear_mask("retouch")` removes every retouch spot. |
-| `list_masks` | — | List modules that carry masks, retouch spots or a changed opacity/blend mode: shape positions, blend settings and tone/colour ranges. |
+| `add_mask` | `module`, `shapes`, `invert=false`, `replace=false`, `instance=0` | Limit a module (e.g. `exposure`, `color_balance`) to drawn shapes: `circle`, `ellipse`, `polygon` (`"smooth": true` makes it a closed curve through the points, like darktable's path tool) or `gradient`, each with optional `feather`, `opacity` and `combine`. The module must already be part of the edit. `instance` picks an extra instance of the module (see `add_module_instance`). |
+| `add_module_instance` | `module`, `name=""`, `settings=null` | Add a second (third, …) instance of a module that is already in the edit, so one module can do two local jobs. It starts as a copy of the first instance, switched on, with no mask and opacity 100, and returns its `instance` number (1, 2, …), which every mask and blend tool and `set_control` take as `instance=`. `settings` overrides parameters of the copy: for `exposure`, `{"exposure": EV, "black": level}`. Not for modules darktable runs once (white balance, colour profiles, crop, orientation, …), modules without blending, or `retouch`. At most 9 instance numbers per module. |
+| `remove_module_instance` | `module`, `instance` | Switch an extra instance off (history cannot be deleted through the sidecar, so it stays, disabled, and keeps its number). |
+| `clear_mask` | `module`, `kind="all"`, `instance=0` | Remove a module's mask: `kind` `all` (default), `drawn` or `parametric`. `clear_mask("retouch")` removes every retouch spot. |
+| `list_masks` | — | List modules that carry masks, retouch spots or a changed opacity/blend mode, and every extra instance (with its `instance` number and `name`): shape positions (a polygon reports `smooth`), blend settings and tone/colour ranges. |
 | `retouch` | `spots`, `replace=false` | Remove blemishes, dust and distractions: each spot is a circle/ellipse/polygon with `mode` `heal` (default), `clone`, `blur` or `fill`, and an optional `source_x`/`source_y`. |
-| `set_blend` | `module`, `opacity`, `blend_mode`, `mask_feather`, `mask_blur`, `mask_contrast`, `mask_brightness` | Change how a module is mixed in: opacity 0-100 %, a blend mode (`normal`, `multiply`, `screen`, `overlay`, `softlight`, `hardlight`, `lighten`, `darken`, `difference`, `average`, `addition`, `subtract`; scene-referred modules offer only `normal`, `multiply`, `difference`, `average`, `addition`, `subtract`), and, for a module with a mask, feather/blur/contrast/brightness of the mask edge. Only the arguments given change. |
-| `add_parametric_mask` | `module`, `channel`, `low`, `high`, `soft`, `invert=false`, `replace=false` | Limit a module to a tone or colour range of its own input: `channel` `luminance` (0-100), `hue` (colour wheel 0-360, `low` > `high` wraps through red) or `chroma` (0-100; hue and chroma for scene-referred RGB modules). Combines with a drawn mask (both must apply) and with other channels. |
+| `set_blend` | `module`, `opacity`, `blend_mode`, `mask_feather`, `mask_blur`, `mask_contrast`, `mask_brightness`, `instance=0` | Change how a module is mixed in: opacity 0-100 %, a blend mode (`normal`, `multiply`, `screen`, `overlay`, `softlight`, `hardlight`, `lighten`, `darken`, `difference`, `average`, `addition`, `subtract`; scene-referred modules offer only `normal`, `multiply`, `difference`, `average`, `addition`, `subtract`), and, for a module with a mask, feather/blur/contrast/brightness of the mask edge. Only the arguments given change. |
+| `add_parametric_mask` | `module`, `channel`, `low`, `high`, `soft`, `invert=false`, `replace=false`, `instance=0` | Limit a module to a tone or colour range of its own input: `channel` `luminance` (0-100), `hue` (colour wheel 0-360, `low` > `high` wraps through red) or `chroma` (0-100; hue and chroma for scene-referred RGB modules). Combines with a drawn mask (both must apply) and with other channels. |
+
+**Module instances.** darktable stores an extra instance as a history entry whose `multi_priority` is its
+number (0 is the module itself) and lists it in the sidecar's `darktable:iop_order_list` (the pipeline
+order as `module,instance,…`); an entry whose instance is missing from that list is ignored, so the list
+is always written out in full with the new instance right after the last one. This was derived from
+darktable 5.6.0's source and what darktable itself writes after "duplicate instance", and checked by
+rendering (jpg and raw): a +1 EV exposure with a second instance at -1 EV masked to a circle renders the
+circle like the unedited photo and everything else at +1 EV; without the order list the second instance
+is silently dropped. Instances can be masked, blended and edited independently. Their sliders are set
+with `set_control(..., instance=N)` through darktable's action system (which numbers instances by pipeline
+position; the server works that out from the sidecar), and `add_module_instance` can set exposure directly.
+`adjust`, `apply_look` and recipes act on a single instance, the one darktable last used, so do those
+before adding instances.
 
 darktable's Lua API cannot draw shapes, so these tools edit a copy of the photo's XMP sidecar and
 load it back into the live session (one undo step in darktable). This needs darktable's "write
