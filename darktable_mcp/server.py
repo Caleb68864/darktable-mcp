@@ -21,6 +21,7 @@ from . import framing
 from . import history
 from . import masks
 from . import overlay
+from . import playbooks
 from .bridge import (
     Bridge,
     DarktableError,
@@ -30,7 +31,7 @@ from .bridge import (
     DarktableTimeout,
 )
 
-mcp = FastMCP("darktable")
+mcp = FastMCP("darktable", instructions=playbooks.SERVER_INSTRUCTIONS)
 bridge = Bridge()
 
 _ERROR_CODES = {
@@ -2043,6 +2044,42 @@ def diagnose() -> dict[str, Any]:
 def darktable_guide() -> str:
     """Return guidance on translating plain-language photo requests into darktable controls."""
     return controls.INTENT_GUIDE
+
+
+@mcp.tool()
+def list_playbooks() -> dict[str, Any]:
+    """List the editing playbooks: tested step-by-step workflows (which tools, in what order, starting
+    values, what to check in the preview, common mistakes). Read the matching one with `get_playbook`
+    BEFORE a local edit, a retouch, a crop, a batch copy or a risky experiment."""
+    return {"ok": True, "result": {"playbooks": [
+        {"name": pb.name, "use_when": pb.use_when} for pb in playbooks.PLAYBOOKS.values()]}}
+
+
+@mcp.tool()
+def get_playbook(name: str) -> dict[str, Any]:
+    """Return one editing playbook by name (see `list_playbooks`): numbered steps naming the exact
+    tools and argument patterns, what to look at after each step, starting values and ranges, the
+    tools' limits and the common mistakes. Start with `local-edit-basics` for any masked edit."""
+    playbook = playbooks.get(name) if isinstance(name, str) else None
+    if playbook is None:
+        return {"ok": False, "error": "unknown_playbook",
+                "message": f"{name!r} is not a playbook. Valid names: {playbooks.names()}"}
+    return {"ok": True, "result": {"name": playbook.name, "use_when": playbook.use_when,
+                                   "playbook": playbook.body}}
+
+
+def _register_playbook_prompts() -> None:
+    """Offer every playbook as an MCP prompt too (clients that surface prompts list them for the user)."""
+    def make(playbook: playbooks.Playbook):
+        def prompt() -> str:
+            return f"Playbook {playbook.name}: {playbook.use_when}\n\n{playbook.body}"
+        return prompt
+
+    for playbook in playbooks.PLAYBOOKS.values():
+        mcp.prompt(name=playbook.name, description=playbook.use_when)(make(playbook))
+
+
+_register_playbook_prompts()
 
 
 @mcp.resource("darktable://guide")
