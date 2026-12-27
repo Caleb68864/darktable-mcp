@@ -42,6 +42,9 @@ checking its own `get_preview` along the way.
 - **Live, conversational editing.** Claude nudges exposure, white balance, contrast, saturation,
   vibrance, shadows, highlights and more on the photo open in your darkroom — you see every change
   land in real time.
+- **Crop and straighten.** `crop` takes a box (or an aspect ratio such as `4:5`) as fractions of the
+  photo; `straighten` levels a tilted horizon and trims the empty corners. Both are previewed and
+  verified, and existing masks stay on the same picture content.
 - **Semantic "looks."** One-word vibes like `moody`, `cinematic`, `golden`, `vivid`, or `faded`
   move several controls together for a coherent starting point, then Claude fine-tunes to taste.
 - **See-the-result preview.** `get_preview` renders the current edit to an actual image Claude can
@@ -228,7 +231,7 @@ right controls.
 
 ## Tools reference
 
-The server exposes **42 tools**. All editing/organizing tools act on the photo currently open in
+The server exposes **48 tools**. All editing/organizing tools act on the photo currently open in
 the darkroom by default; those noted below accept `all_selected=true` to act on the entire
 lighttable selection instead.
 
@@ -238,11 +241,13 @@ lighttable selection instead.
 |---|---|---|
 | `open_in_darkroom` | `query` | Open the first photo whose filename contains `query` in the darkroom, so edits are visible. |
 | `get_current_image` | — | Report which photo is open in the darkroom (the one edits apply to). |
-| `adjust` | `control`, `direction`, `amount=3` | Nudge one control and watch it change live. `control`: brightness/exposure, warmth/temperature, tint, contrast, saturation, vibrance, shadows, highlights, filmic_contrast, whites, blacks. `direction`: up/down. `amount`: 1 (tiny) – 10 (large). |
+| `adjust` | `control`, `direction`, `amount=3` | Nudge one control and watch it change live. `control`: any name from the controls table below (brightness/exposure, warmth, tint, contrast, saturation, vibrance, shadows, highlights, local_contrast, sharpen, dehaze, vignette, grain, chroma, …). `direction`: up/down. `amount`: 1 (tiny) – 10 (large). |
 | `reset_current` | — | Discard all edits on the current photo and start over. (Re-applies darktable's scene-referred defaults, incl. color calibration — not the camera's as-shot look.) |
-| `set_control` | `control`, `value` | Set an **exact** value in real units (e.g. `exposure` 1.2 EV, `shadows` 10). Returns the readback (exposure converted to EV). Prefer this over `adjust` for repeatable edits. |
-| `set_module` | `module`, `enabled` | Turn a module on/off: `denoise`, `color_calibration`, `shadows_highlights`, `color_balance`, `sigmoid`, `filmic`, `exposure`. |
+| `set_control` | `control`, `value` | Set an **exact** value in real units (e.g. `exposure` 1.2 EV, `shadows` 10). Returns the value darktable applied (real units; `clamped: true` if it was past the slider's limit). Prefer this over `adjust` for repeatable edits. |
+| `set_module` | `module`, `enabled` | Turn a module on/off: `denoise`, `color_calibration`, `shadows_highlights`, `color_balance`, `sigmoid`, `filmic`, `exposure`, `local_contrast`, `sharpen`, `dehaze`, `vignette`, `grain`, `agx`. |
 | `set_white_balance` | `mode` | `as_shot` (the camera's WB) or `camera_reference` (D65). |
+| `crop` | `left`, `top`, `right`, `bottom`, `aspect=None` | Crop to a box given as fractions of the whole (uncropped) photo as displayed; `crop(0, 0, 1, 1)` removes the crop. `aspect` (`"3:2"`, `"4:5"`, `"1:1"`, `"16:9"`, `"original"`) picks the largest centred box of that shape inside the given box. Reports the final box, pixel size and aspect. |
+| `straighten` | `degrees`, `crop_to_fit=true` | Rotate by -10 to 10 degrees (positive = counter-clockwise on screen) to level a horizon; `crop_to_fit` trims the empty corners at the photo's own aspect ratio. `0` removes it. |
 | `apply_recipe` | `recipe`, `reset=true` | Apply a named recipe (`night_lights`, `indoor_gym`) or a list of steps `{"control","value"}` / `{"module","enabled"}` / `{"white_balance"}`. Steps are spaced ~400 ms apart. |
 | `list_recipes` | — | Names of the built-in recipes. |
 
@@ -362,11 +367,61 @@ Friendly names you can ask Claude to `adjust`, and the darktable module/slider e
 | `filmic_contrast` | `iop/filmicrgb/contrast` |
 | `whites` | `iop/filmicrgb/white relative exposure` |
 | `blacks` | `iop/filmicrgb/black relative exposure` |
+| `global_vibrance` | `iop/colorbalancergb/global vibrance` |
+| `sigmoid_contrast` | `iop/sigmoid/contrast` |
+| `local_contrast` | `iop/bilat/detail` |
+| `sharpen` | `iop/sharpen/amount` |
+| `sharpen_radius` | `iop/sharpen/radius` |
+| `dehaze` | `iop/hazeremoval/strength` |
+| `vignette` | `iop/vignette/brightness` |
+| `vignette_start` | `iop/vignette/fall-off start` |
+| `vignette_falloff` | `iop/vignette/fall-off radius` |
+| `grain` | `iop/grain/strength` |
+| `grain_size` | `iop/grain/coarseness` |
+| `denoise_strength` | `iop/denoiseprofile/strength` |
+| `ca_strength` | `iop/cacorrectrgb/strength` |
+| `highlight_clip` | `iop/highlights/clipping threshold` |
+| `agx_contrast` | `iop/agx/curve/contrast` |
+| `agx_slope` | `iop/agx/look/slope` |
+| `agx_lift` | `iop/agx/look/lift` |
+| `agx_brightness` | `iop/agx/look/brightness` |
+| `agx_saturation` | `iop/agx/look/saturation` |
+| `agx_white` | `iop/agx/white relative exposure` |
+| `agx_black` | `iop/agx/black relative exposure` |
+| `sigmoid_skew` | `iop/sigmoid/skew` |
+| `sigmoid_white` | `iop/sigmoid/target white` |
+| `sigmoid_black` | `iop/sigmoid/target black` |
+| `chroma` | `iop/colorbalancergb/global chroma` |
+| `brilliance` | `iop/colorbalancergb/global brilliance` |
+| `hue_shift` | `iop/colorbalancergb/hue shift` |
+| `saturation_shadows` | `iop/colorbalancergb/saturation/shadows` |
+| `saturation_midtones` | `iop/colorbalancergb/saturation/mid-tones` |
+| `saturation_highlights` | `iop/colorbalancergb/saturation/highlights` |
+| `brilliance_shadows` | `iop/colorbalancergb/brilliance/shadows` |
+| `brilliance_midtones` | `iop/colorbalancergb/brilliance/mid-tones` |
+| `brilliance_highlights` | `iop/colorbalancergb/brilliance/highlights` |
+
+`set_control` takes real units for all of them and reports what darktable applied (a value past the
+slider's limit is clamped and flagged). Ranges and defaults are in the `darktable_guide`. Notes:
+`highlight_clip` is raw-only (refused on JPEG/PNG), `denoise_strength` is much weaker on JPEGs, and
+a photo should use one tone mapper (`filmic_contrast`, `sigmoid_*` or `agx_*`) at a time.
+
+### Crop and straighten
+
+`crop` and `straighten` do not drive darktable's sliders. Tried live, `iop/crop/left` etc. do take
+the raw edge values, but they are set one edge at a time, so a sequence that passes through
+left >= right gives a degenerate frame (a 4x4 image was seen), and darktable's readback and size
+report lag. Instead each call writes one complete `crop` (or `ashift`, "rotate and perspective")
+history entry into a copy of the photo's XMP sidecar and loads it back, like the mask tools: one
+undo step, validated first, and (like masks) it needs the "write sidecar file" preference on.
+`straighten` rotates by -10..10 degrees and, by default, crops away the empty corners at the photo's
+own aspect ratio. Existing masks stay on the same picture content after `crop`; after `straighten`
+they shift and `list_masks` is approximate.
 
 ### Semantic looks (`apply_look`)
 
 `warmer` · `cooler` · `brighter` · `darker` · `punchy` · `vivid` · `muted` · `faded` · `moody` ·
-`golden` · `cinematic` · `soft`
+`golden` · `cinematic` · `soft` · `crisp` · `grainy` · `vignetted` · `film`
 
 Each is a curated sequence of nudges — for example, `moody` cools the white balance, dims the
 image, drops saturation, adds contrast, and deepens the shadows.

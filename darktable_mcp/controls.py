@@ -28,6 +28,40 @@ CONTROLS: dict[str, str] = {
     "filmic_contrast": "iop/filmicrgb/contrast",
     "whites": "iop/filmicrgb/white relative exposure",
     "blacks": "iop/filmicrgb/black relative exposure",
+    # detail and finishing
+    "local_contrast": "iop/bilat/detail",
+    "sharpen": "iop/sharpen/amount",
+    "sharpen_radius": "iop/sharpen/radius",
+    "dehaze": "iop/hazeremoval/strength",
+    "vignette": "iop/vignette/brightness",
+    "vignette_start": "iop/vignette/fall-off start",
+    "vignette_falloff": "iop/vignette/fall-off radius",
+    "grain": "iop/grain/strength",
+    "grain_size": "iop/grain/coarseness",
+    "denoise_strength": "iop/denoiseprofile/strength",
+    "ca_strength": "iop/cacorrectrgb/strength",
+    "highlight_clip": "iop/highlights/clipping threshold",
+    # agx and sigmoid tone mappers (pick one tone mapper per photo)
+    "agx_contrast": "iop/agx/curve/contrast",
+    "agx_slope": "iop/agx/look/slope",
+    "agx_lift": "iop/agx/look/lift",
+    "agx_brightness": "iop/agx/look/brightness",
+    "agx_saturation": "iop/agx/look/saturation",
+    "agx_white": "iop/agx/white relative exposure",
+    "agx_black": "iop/agx/black relative exposure",
+    "sigmoid_skew": "iop/sigmoid/skew",
+    "sigmoid_white": "iop/sigmoid/target white",
+    "sigmoid_black": "iop/sigmoid/target black",
+    # more color balance rgb
+    "chroma": "iop/colorbalancergb/global chroma",
+    "brilliance": "iop/colorbalancergb/global brilliance",
+    "hue_shift": "iop/colorbalancergb/hue shift",
+    "saturation_shadows": "iop/colorbalancergb/saturation/shadows",
+    "saturation_midtones": "iop/colorbalancergb/saturation/mid-tones",
+    "saturation_highlights": "iop/colorbalancergb/saturation/highlights",
+    "brilliance_shadows": "iop/colorbalancergb/brilliance/shadows",
+    "brilliance_midtones": "iop/colorbalancergb/brilliance/mid-tones",
+    "brilliance_highlights": "iop/colorbalancergb/brilliance/highlights",
 }
 
 # Slider ranges used to convert darktable's normalized readback into real units.
@@ -44,6 +78,12 @@ MODULES: dict[str, str] = {
     "sigmoid": "sigmoid",
     "filmic": "filmicrgb",
     "exposure": "exposure",
+    "local_contrast": "bilat",
+    "sharpen": "sharpen",
+    "dehaze": "hazeremoval",
+    "vignette": "vignette",
+    "grain": "grain",
+    "agx": "agx",
 }
 WHITE_BALANCE_MODES = {"as_shot": "as shot", "camera_reference": "camera reference"}
 
@@ -96,6 +136,10 @@ LOOKS: dict[str, list[tuple[str, str, int]]] = {
         ("saturation", "down", 1), ("shadows", "down", 2),
     ],
     "soft": [("contrast", "down", 2), ("highlights", "down", 1), ("shadows", "up", 1)],
+    "crisp": [("local_contrast", "up", 8), ("sharpen", "up", 10), ("contrast", "up", 1)],
+    "grainy": [("grain", "up", 10)],
+    "vignetted": [("vignette", "down", 5)],
+    "film": [("grain", "up", 6), ("vignette", "down", 3), ("saturation", "down", 1), ("contrast", "up", 1)],
 }
 
 # Starter styles built from the live pipeline (name -> nudge sequence). Running `build_starter_styles`
@@ -127,7 +171,7 @@ with `set_control` or `apply_recipe`; use nudges only for small follow-up change
 ## Two ways to edit
 - `apply_look(look)` — a one-word semantic move that nudges several controls together. Best first
   step for a vibe: warmer, cooler, brighter, darker, punchy, vivid, muted, faded, moody, golden,
-  cinematic, soft.
+  cinematic, soft, crisp, grainy, vignetted, film.
 - `adjust(control, direction, amount)` — fine-tune a single control after the user reacts.
 - `set_control(control, value)` — set an exact value in the control's real units.
 - `apply_recipe(name_or_steps)` — apply `night_lights`, `indoor_gym`, or explicit exact steps.
@@ -143,14 +187,69 @@ with `set_control` or `apply_recipe`; use nudges only for small follow-up change
 - shadows — lift/lower the dark tones. up = brighter shadows (opens them up).
 - highlights — lift/lower the bright tones. down = tames blown highlights.
 - whites / blacks — the white/black points via filmic (advanced; small nudges).
+- global_vibrance — color balance rgb vibrance: boosts the dull colors more than the vivid ones.
+- chroma — overall colorfulness at the same lightness (color balance rgb). brilliance — lightness
+  of the colors themselves. hue_shift — rotate all hues (degrees).
+- saturation_shadows / saturation_midtones / saturation_highlights and brilliance_shadows /
+  brilliance_midtones / brilliance_highlights — the same two moves, limited to one tonal range
+  (e.g. brilliance_shadows up opens the shadows without touching the highlights).
+- local_contrast — midtone detail and texture ("clarity"). up = crisper. sharpen / sharpen_radius
+  — amount and radius of sharpening (sharpen is a gentle step; use `set_control` for more).
+- dehaze — haze removal strength. up = clearer, more contrasty distance; negative adds haze.
+- vignette — corner brightness. down = darker corners, up = lighter. vignette_start = how far
+  from the centre it begins (smaller = bigger effect), vignette_falloff = how soft the edge is.
+- grain — film grain strength. grain_size — grain coarseness (darktable's own slider).
+- denoise_strength — noise reduction strength of the denoise (profiled) module. Works best on raw
+  photos; the effect is slight on JPEGs.
+- sigmoid_contrast, sigmoid_skew, sigmoid_white, sigmoid_black — the sigmoid tone mapper.
+  agx_contrast (the curve), agx_slope / agx_lift / agx_brightness / agx_saturation (its "look") and
+  agx_white / agx_black (its exposure range; agx_white alone has a subtle effect) — the agx tone
+  mapper. A photo should use ONE tone mapper (filmic, sigmoid or agx): enabling a second one stacks
+  on top of the first; turn the other off with `set_module`.
+- ca_strength — chromatic aberration (colored edge fringes) correction strength.
+- highlight_clip — the highlight reconstruction module's clipping threshold. Raw photos only: on a
+  JPEG/PNG it is refused.
 
 `amount` is a relative step, 1 (tiny) to 10 (large). Default 3 for a first move; smaller for
-fine-tuning.
+fine-tuning. Step sizes differ per control (sharpen, dehaze and vignette move in very small steps):
+for those, prefer `set_control` with an exact value.
+
+## Exact values (set_control)
+Real units, as darktable's sliders show them (a value past the slider's limit is clamped and the
+reply says `clamped`). Defaults in brackets.
+- local_contrast -1..4 [0.25]; sharpen 0..2 [0.5]; sharpen_radius 0..99 [2]; dehaze -1..1 [0.2];
+  denoise_strength 0.001..1000 [1].
+- vignette -1..1 [-0.5]; vignette_start 0..200 [80]; vignette_falloff 0..200 [50].
+- grain 0..100 [25]; grain_size 0.1..30 [7.5, about ISO 1600].
+- chroma, brilliance and the saturation_* / brilliance_* range controls -1..1 [0]; hue_shift
+  -180..180 degrees [0]; global_vibrance, contrast -1..1 [0].
+- sigmoid_contrast 0.1..10 [1.5]; sigmoid_skew -1..1 [0]; sigmoid_white 20..1600 [100];
+  sigmoid_black 0..15 [0.0152].
+- agx_contrast 0.1..10 [3]; agx_slope 0..10 [1]; agx_lift -1..1 [0]; agx_brightness 0..100 [1];
+  agx_saturation 0..10 [1]; agx_white 0.1..20 [6.5]; agx_black -20..-0.1 [-10].
+- ca_strength 0..4 [0.5]; highlight_clip 0..2 [1].
 
 ## Seeing the result
 - `get_preview` renders the current edit to an image you can actually look at. Use it to close the
   loop: make a change, call `get_preview`, judge it, then decide the next nudge — rather than
   editing blind. Especially call it before telling the user something looks a certain way.
+
+## Crop and straighten
+Do these first, before masks and retouch: they change what the picture's coordinates mean.
+- `straighten(degrees)` levels a tilted horizon, -10 to 10. Positive turns the picture
+  counter-clockwise on screen, so use it when the horizon runs downhill to the right (the right
+  side rises); negative when it runs uphill. Judge the tilt on a `get_preview` first. By default
+  the empty corners are cropped away (`crop_to_fit=false` keeps them), so the picture gets a little
+  tighter. `straighten(0)` removes it. Photos that already have perspective correction are refused.
+- `crop(left, top, right, bottom)` keeps the box given as fractions of the WHOLE photo as it
+  currently looks (0,0 = top-left corner, 1,1 = bottom-right). The numbers always refer to the full
+  frame, so a second `crop` replaces the first. `crop(0, 0, 1, 1)` removes the crop.
+- `crop(0, 0, 1, 1, aspect="4:5")` is the quick way to a standard shape: the largest centred box of
+  that proportion ("3:2", "1:1", "16:9"; "2:3" is portrait; "original" keeps the photo's own).
+  Give a smaller box plus `aspect` to keep a subject: `crop(0.3, 0, 1, 1, "1:1")` is the largest
+  square in the right 70%.
+- Always `get_preview` afterwards. Existing masks and retouch spots stay on the same picture
+  content when you crop; after `straighten` they move slightly and `list_masks` is approximate.
 
 ## Local edits: masks and retouch
 Coordinates are fractions of the image `get_preview` returns: x 0 = left, 1 = right; y 0 = top,

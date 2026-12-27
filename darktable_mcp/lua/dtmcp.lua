@@ -97,6 +97,37 @@ local CONTROLS = {
   filmic_contrast = "iop/filmicrgb/contrast",
   whites          = "iop/filmicrgb/white relative exposure",
   blacks          = "iop/filmicrgb/black relative exposure",
+  local_contrast  = "iop/bilat/detail",
+  sharpen         = "iop/sharpen/amount",
+  sharpen_radius  = "iop/sharpen/radius",
+  dehaze          = "iop/hazeremoval/strength",
+  vignette        = "iop/vignette/brightness",
+  vignette_start  = "iop/vignette/fall-off start",
+  vignette_falloff = "iop/vignette/fall-off radius",
+  grain           = "iop/grain/strength",
+  grain_size      = "iop/grain/coarseness",
+  denoise_strength = "iop/denoiseprofile/strength",
+  ca_strength     = "iop/cacorrectrgb/strength",
+  highlight_clip  = "iop/highlights/clipping threshold",
+  agx_contrast    = "iop/agx/curve/contrast",
+  agx_slope       = "iop/agx/look/slope",
+  agx_lift        = "iop/agx/look/lift",
+  agx_brightness  = "iop/agx/look/brightness",
+  agx_saturation  = "iop/agx/look/saturation",
+  agx_white       = "iop/agx/white relative exposure",
+  agx_black       = "iop/agx/black relative exposure",
+  sigmoid_skew    = "iop/sigmoid/skew",
+  sigmoid_white   = "iop/sigmoid/target white",
+  sigmoid_black   = "iop/sigmoid/target black",
+  chroma          = "iop/colorbalancergb/global chroma",
+  brilliance      = "iop/colorbalancergb/global brilliance",
+  hue_shift       = "iop/colorbalancergb/hue shift",
+  saturation_shadows    = "iop/colorbalancergb/saturation/shadows",
+  saturation_midtones   = "iop/colorbalancergb/saturation/mid-tones",
+  saturation_highlights = "iop/colorbalancergb/saturation/highlights",
+  brilliance_shadows    = "iop/colorbalancergb/brilliance/shadows",
+  brilliance_midtones   = "iop/colorbalancergb/brilliance/mid-tones",
+  brilliance_highlights = "iop/colorbalancergb/brilliance/highlights",
 }
 
 -- ---- internal helpers ----------------------------------------------------
@@ -105,6 +136,21 @@ local function current_image()
   if dtmcp._current then return dtmcp._current end
   local sel = dt.gui.selection()
   return sel and sel[1] or nil
+end
+
+-- Modules whose controls only exist for raw photos. Acting on their (never built) widgets with a
+-- JPEG/PNG open crashed darktable in testing, so refuse before touching them.
+local RAW_ONLY = { highlights = true }
+
+local function needs_raw(path)
+  local op = path:match("^iop/([^/]+)")
+  if op and RAW_ONLY[op] then
+    local img = current_image()
+    if not (img and img.is_raw) then
+      return "the " .. op .. " module only applies to raw photos; the open photo is not raw"
+    end
+  end
+  return nil
 end
 
 -- Images to act on: the lighttable selection if `all_selected` and non-empty, else current image.
@@ -194,6 +240,8 @@ function dtmcp.adjust(control, direction, amount)
   end
   local effect = (direction == "down") and "down" or "up"
   amount = tonumber(amount) or 3
+  local raw_err = needs_raw(path)
+  if raw_err then return encode({ error = raw_err, where = "adjust" }) end
   dtmcp._wait_ready()                               -- don't race a pending render
   local module = path:gsub("/[^/]*$", "")
   dt.gui.action(module, 0, "enable", "on", 1)       -- ensure module enabled (element "on" is rejected)
@@ -209,6 +257,8 @@ local MODULES = {
   denoise = "denoiseprofile", color_calibration = "channelmixerrgb",
   shadows_highlights = "shadhi", color_balance = "colorbalancergb",
   sigmoid = "sigmoid", filmic = "filmicrgb", exposure = "exposure",
+  local_contrast = "bilat", sharpen = "sharpen", dehaze = "hazeremoval",
+  vignette = "vignette", grain = "grain", agx = "agx",
 }
 local WHITE_BALANCE = { as_shot = "as shot", camera_reference = "camera reference" }
 
@@ -222,15 +272,20 @@ end
 local function set_control_value(control, value)
   local path = CONTROLS[control]
   if not path then return { ok = false, path = nil, error = "unknown control: " .. tostring(control) } end
+  local raw_err = needs_raw(path)
+  if raw_err then return { ok = false, path = path, error = raw_err } end
   -- gsub returns (string, count): bind to a local so the count isn't passed as an extra arg.
   local module = path:gsub("/[^/]*$", "")
   dt.gui.action(module, 0, "enable", "on", 1)  -- form validated live on 5.6.2
-  dt.gui.action(path, 0, "value", "set", value)
+  -- "set" returns the value darktable actually applied, in real units and after clamping to the
+  -- slider's limits; the plain "value" readback is only a position (0..1, plus flag bits).
+  local applied = dt.gui.action(path, 0, "value", "set", value)
   local readback = dt.gui.action(path, 0, "value", "", 0)
   if type(readback) ~= "number" or readback ~= readback then
     return { ok = false, path = path, readback = nil, error = "control readback was nil or invalid" }
   end
-  return { ok = true, path = path, readback = readback }
+  if type(applied) ~= "number" or applied ~= applied then applied = nil end
+  return { ok = true, path = path, readback = readback, applied = applied }
 end
 
 function dtmcp.set_control(control, value)

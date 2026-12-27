@@ -15,6 +15,7 @@ from mcp.server.fastmcp import FastMCP, Image
 
 from . import config as config_module
 from . import controls
+from . import framing
 from . import masks
 from .bridge import (
     Bridge,
@@ -183,7 +184,9 @@ def get_current_image() -> dict[str, Any]:
 def adjust(control: str, direction: str, amount: int = 3) -> dict[str, Any]:
     """Nudge a control on the current photo and watch it change live.
 
-    control: one of brightness/exposure, warmth/temperature, tint, contrast, saturation, vibrance.
+    control: one of brightness/exposure, warmth/temperature, tint, contrast, saturation, vibrance,
+    shadows, highlights, local_contrast, sharpen, dehaze, vignette, grain, chroma, brilliance and
+    more (the full list is in the error for an unknown name and in `darktable_guide`).
     direction: "up" or "down".
     amount: relative step size 1 (tiny) to 10 (large); default 3.
 
@@ -215,7 +218,8 @@ def apply_look(look: str) -> dict[str, Any]:
     """Apply a one-word semantic look to the current photo by nudging several controls together.
 
     look: one of warmer, cooler, brighter, darker, punchy, vivid, muted, faded, moody, golden,
-    cinematic, soft. Use this for an overall vibe, then fine-tune with `adjust`.
+    cinematic, soft, crisp, grainy, vignetted, film. Use this for an overall vibe, then fine-tune
+    with `adjust`.
     """
     seq = controls.LOOKS.get(look.lower())
     if seq is None:
@@ -617,7 +621,12 @@ def restart_darktable(confirm: bool = False) -> dict[str, Any]:
 @mcp.tool()
 @_text_args("control")
 def set_control(control: str, value: float) -> dict[str, Any]:
-    """Set an exact slider value in real units, then return its readback."""
+    """Set an exact slider value in real units and return the value darktable applied.
+
+    Same control names as `adjust` (see `darktable_guide` for each control's range and default).
+    A value past the slider's limit is clamped; the reply says `clamped`. Turns the control's
+    module on if it was off. Raw-only controls (highlight_clip) refuse JPEG/PNG photos.
+    """
     name = control.lower()
     if name not in controls.CONTROLS:
         return {"ok": False, "error": "unknown_control",
@@ -633,14 +642,26 @@ def set_control(control: str, value: float) -> dict[str, Any]:
 
     def run() -> dict[str, Any]:
         result = bridge.call("set_control", name, number)
-        if isinstance(result, dict) and isinstance(result.get("readback"), (int, float)):
-            bounds = controls.CONTROL_RANGES.get(name)
-            if bounds:
-                low, high = bounds
-                result["value"] = low + result["readback"] * (high - low)
+        if isinstance(result, dict):
+            # darktable's own answer to "set" is the value it applied (real units, clamped to the
+            # slider's limits); the readback is only a 0..1 slider position plus flag bits (+2, +4).
+            applied = result.pop("applied", None)
+            readback = result.get("readback")
+            isnumber = isinstance(applied, (int, float)) and not isinstance(applied, bool)
+            if isnumber and controls.math.isfinite(applied):
+                result["value"] = round(applied, 5)  # darktable stores float32: 0.3 comes back as 0.29999995
                 result["units"] = "EV" if name in {"brightness", "exposure"} else "real"
-            else:
-                result["normalized"] = result.pop("readback")
+                result["clamped"] = abs(applied - number) > 0.01 * max(1.0, abs(number))
+                if isinstance(readback, (int, float)):
+                    result["normalized"] = result.pop("readback") % 2.0
+            elif isinstance(readback, (int, float)):
+                bounds = controls.CONTROL_RANGES.get(name)
+                if bounds:
+                    low, high = bounds
+                    result["value"] = low + (readback % 2.0) * (high - low)
+                    result["units"] = "EV" if name in {"brightness", "exposure"} else "real"
+                else:
+                    result["normalized"] = result.pop("readback")
         return result
     return _guard(run)
 
@@ -667,6 +688,45 @@ def set_white_balance(mode: str) -> dict[str, Any]:
         return {"ok": False, "error": "unknown_white_balance",
                 "message": f"mode must be one of {sorted(controls.WHITE_BALANCE_MODES)}"}
     return _guard(lambda: bridge.call("set_white_balance", name))
+
+
+@mcp.tool()
+def crop(left: float, top: float, right: float, bottom: float, aspect: str | None = None) -> dict[str, Any]:
+    """Crop the photo open in the darkroom. Fractions of the WHOLE (uncropped) photo as displayed:
+    left/top = 0 is the top-left corner, right/bottom = 1 the bottom-right; left < right and
+    top < bottom. `crop(0, 0, 1, 1)` removes the crop. The numbers always refer to the full frame,
+    so calling crop again replaces the previous crop rather than cropping the crop.
+
+    aspect (optional): "3:2", "4:5", "1:1", "16:9" (width:height as displayed; "2:3" is portrait)
+    or "original". The result is the largest box of that aspect ratio, centred inside the given
+    box (use crop(0, 0, 1, 1, "1:1") for a centred square of the whole photo). The reply reports
+    the final box, size in pixels and aspect. Existing masks stay on the same picture content.
+    Call `get_preview` afterwards to check the framing; `reset_current` also removes the crop.
+    """
+    if aspect is not None and not isinstance(aspect, str):
+        return {"ok": False, "error": "bad_aspect", "message": "aspect must be text such as '3:2'"}
+    return _sidecar_edit(lambda sidecar, geometry: framing.set_crop(
+        sidecar, geometry, left, top, right, bottom, aspect))
+
+
+@mcp.tool()
+def straighten(degrees: float, crop_to_fit: bool = True) -> dict[str, Any]:
+    """Rotate the photo open in the darkroom by a small angle to level a tilted horizon.
+
+    degrees: -10 to 10. Positive turns the picture counter-clockwise on screen (the right side
+    rises, the left side drops): use it when the horizon runs downhill to the right. Negative turns
+    it clockwise. 0 removes the rotation. Judge the tilt on a `get_preview` first, then confirm.
+    crop_to_fit (default true): crops away the empty corners the rotation would otherwise leave,
+    keeping the photo's aspect ratio (the picture gets slightly tighter). false keeps the whole
+    rotated frame with empty (black) corners.
+    Rotation is done by darktable's "rotate and perspective" module; a photo that already has
+    perspective correction is refused. Mask positions (`add_mask`, `retouch`) are only approximate
+    afterwards — straighten first, then place masks.
+    """
+    if not isinstance(crop_to_fit, bool):
+        return {"ok": False, "error": "bad_flag", "message": "crop_to_fit must be a boolean"}
+    return _sidecar_edit(lambda sidecar, geometry: framing.set_straighten(
+        sidecar, geometry, degrees, crop_to_fit))
 
 
 MAX_RECIPE_STEPS = 50
