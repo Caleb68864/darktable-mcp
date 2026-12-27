@@ -185,10 +185,24 @@ pass `all_selected=true` to act on the whole lighttable selection (see `get_sele
 - `set_color_label(color, on)` — red/yellow/green/blue/purple flags for sorting.
 - `add_tag(tag)` / `remove_tag(tag)` / `get_tags` — keyword tags (created on demand).
 - `set_metadata(field, value)` / `get_metadata` — title/creator/publisher/rights/description,
-  plus read-only EXIF (camera, lens, ISO, aperture, exposure).
-- `list_collection` — the photos in the active lighttable filter. `duplicate_image` — a virtual
-  copy with independent edits. `import_images(path)` — add files/folders. `export_image(path,
-  format, max_size)` — write the edited photo to a real JPEG/PNG/TIFF.
+  plus read-only EXIF (camera, lens, ISO, aperture, shutter, focal length, capture time) and state
+  (id, folder, raw?, size, edited?).
+- `list_collection` — the photos in the active lighttable filter. `import_images(path)` — add
+  files/folders. `export_image(path, format, max_size)` — write the edited photo to a real
+  JPEG/PNG/TIFF.
+- Finding photos: `search_images(...)` answers "which photos are ...?" — by filename, folder,
+  rating, color label, tag, camera, lens, ISO, focal length, date or edited/untouched — and returns
+  ids with their EXIF; `truncated` means more matched. `list_folders` lists the film rolls.
+  `set_collection(rules)` makes the lighttable show a filtered set (folder, tag, rating, color
+  label, camera, lens, ISO, date, filename; and/or/except); `set_collection(reset=true)` shows
+  everything again. Check it with `list_collection`, then use `all_selected=true` tools.
+- Same filename in several folders, or virtual copies? `open_in_darkroom(query)` reports
+  `match_count` and `other_candidates`; open the exact one with `open_in_darkroom(image_id=...)`
+  (or narrow with `folder=`). `copy_edit` refuses an ambiguous source and lists `candidates`;
+  repeat with `from_image_id`.
+- `duplicate_image` — a virtual copy; `with_edit=true` keeps the current edit (try an A/B variant
+  without losing the original), and the result's `new_id` opens with `open_in_darkroom(image_id=)`.
+- `group_images(action, image_ids)` — "group"/"ungroup"/"set_leader"/"get" for bursts and brackets.
 - `set_location(lat, lon, elevation)` — geotag the photo.
 - Styles: `apply_style(name, all_selected=true)` batches a look across the selection.
   `import_style(path)` loads a downloaded .dtstyle (including LUT-based looks); `export_style`

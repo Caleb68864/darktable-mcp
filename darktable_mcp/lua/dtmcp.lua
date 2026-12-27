@@ -117,6 +117,42 @@ local function targets(all_selected)
   return img and { img } or {}
 end
 
+local function nonempty(v)
+  if type(v) == "string" and v ~= "" then return v end
+  return nil
+end
+
+local function positive(v)  -- a usable EXIF number (0, nan and absent all mean "unknown")
+  if type(v) == "number" and v == v and v > 0 then return v end
+  return nil
+end
+
+-- "1/250s" for fast shutters, "2.5s" for slow ones; nil when unknown.
+local function shutter_text(seconds)
+  if not seconds then return nil end
+  if seconds >= 0.5 then return (string.format("%.1f", seconds):gsub("%.0$", "")) .. "s" end
+  return "1/" .. string.format("%d", math.floor(1 / seconds + 0.5)) .. "s"
+end
+
+-- Capture time as ISO "YYYY-MM-DDTHH:MM:SS" (nil when the file has none).
+local function taken_iso(img)
+  local s = img.exif_datetime_taken
+  if type(s) ~= "string" then return nil end
+  local y, mo, d, h, mi, sec = s:match("^(%d%d%d%d):(%d%d):(%d%d)[ T](%d%d):(%d%d):(%d%d)")
+  if not y or tonumber(y) < 1900 then return nil end
+  return y .. "-" .. mo .. "-" .. d .. "T" .. h .. ":" .. mi .. ":" .. sec
+end
+
+local function exif_info(img)
+  local exposure = positive(img.exif_exposure)
+  return dtmcp._object({
+    maker = nonempty(img.exif_maker), model = nonempty(img.exif_model), lens = nonempty(img.exif_lens),
+    iso = positive(img.exif_iso), aperture = positive(img.exif_aperture),
+    exposure = exposure, shutter = shutter_text(exposure),
+    focal_length = positive(img.exif_focal_length), datetime = taken_iso(img),
+  })
+end
+
 local function image_info(img)
   if not img then return nil end
   return {
@@ -124,6 +160,12 @@ local function image_info(img)
     path = img.path,
     rating = img.rating,
     id = img.id,
+    version = img.duplicate_index,
+    is_raw = img.is_raw,
+    is_altered = img.is_altered,
+    width = img.width,
+    height = img.height,
+    exif = exif_info(img),
   }
 end
 
@@ -146,38 +188,87 @@ function dtmcp.list_images(filter, limit)
   for i = 1, #dt.database do
     local img = dt.database[i]
     if (not filter) or img.filename:lower():find(filter, 1, true) then
-      out[#out + 1] = { filename = img.filename, path = img.path, rating = img.rating }
+      out[#out + 1] = { id = img.id, filename = img.filename, path = img.path, rating = img.rating }
       if #out >= limit then break end
     end
   end
   return encode({ count = #out, images = out })
 end
 
-function dtmcp.open_in_darkroom(query)
-  query = query and query:lower() or ""
+-- Photos that match a lookup. `image_id` is exact; otherwise `query` is a filename substring,
+-- narrowed by an optional `folder` substring. Exact filename matches are listed first.
+local function brief(img)
+  return { id = img.id, filename = img.filename, folder = img.path, version = img.duplicate_index }
+end
+
+local function slashes(s) return (s:gsub("\\", "/")):lower() end
+
+local function find_matches(query, image_id, folder)
+  if image_id then
+    for i = 1, #dt.database do
+      local img = dt.database[i]
+      if img.id == image_id then return { img } end
+    end
+    return {}
+  end
+  query = (query or ""):lower()
+  folder = (folder and folder ~= "") and slashes(folder) or nil
+  local exact, partial = {}, {}
   for i = 1, #dt.database do
     local img = dt.database[i]
-    if img.filename:lower():find(query, 1, true) then
-      local darkroom = dt.gui.views.darkroom
-      -- Select first: on Linux (5.6.2) leaving lighttable for darkroom is silently refused
-      -- unless an image is selected/acted-on, so the view stays "lighttable".
-      dt.gui.selection({ img })
-      if dt.gui.current_view() == darkroom then
-        darkroom.display_image(img)
-      else
-        dt.gui.current_view(darkroom)  -- explicit setter: reliably switches view (display_image alone isn't)
-        dtmcp._wait_ready()
-        darkroom.display_image(img)
-      end
-      dtmcp._current = img
-      -- The view switch + image load is asynchronous; wait until darkroom is active AND the
-      -- pixelpipe is ready (a module slider reads a real number, not nan) before returning, so
-      -- the first following adjust actually lands on this image.
-      dtmcp._wait_ready()
-      return encode({ opened = image_info(img), view = dt.gui.current_view().id })
+    local name = img.filename:lower()
+    if name:find(query, 1, true) and ((not folder) or slashes(img.path):find(folder, 1, true)) then
+      if name == query then exact[#exact + 1] = img else partial[#partial + 1] = img end
     end
   end
-  return encode({ error = "no image matching '" .. query .. "'" })
+  for _, img in ipairs(partial) do exact[#exact + 1] = img end
+  return exact
+end
+
+local MAX_CANDIDATES = 10
+
+-- `brief` entries for matches[first..], capped so a huge match set stays readable.
+local function candidates_from(matches, first)
+  local out = {}
+  for i = first, math.min(#matches, first + MAX_CANDIDATES - 1) do out[#out + 1] = brief(matches[i]) end
+  return out
+end
+
+local function no_match_error(what, query, image_id, folder)
+  if image_id then return "no " .. what .. " with id " .. tostring(image_id) end
+  local msg = "no " .. what .. " matching '" .. (query or ""):lower() .. "'"
+  if folder and folder ~= "" then msg = msg .. " in a folder matching '" .. folder .. "'" end
+  return msg
+end
+
+function dtmcp.open_in_darkroom(query, image_id, folder)
+  local matches = find_matches(query, image_id, folder)
+  local img = matches[1]
+  if not img then return encode({ error = no_match_error("image", query, image_id, folder) }) end
+  local darkroom = dt.gui.views.darkroom
+  -- Select first: on Linux (5.6.2) leaving lighttable for darkroom is silently refused
+  -- unless an image is selected/acted-on, so the view stays "lighttable".
+  dt.gui.selection({ img })
+  if dt.gui.current_view() == darkroom then
+    darkroom.display_image(img)
+  else
+    dt.gui.current_view(darkroom)  -- explicit setter: reliably switches view (display_image alone isn't)
+    dtmcp._wait_ready()
+    darkroom.display_image(img)
+  end
+  dtmcp._current = img
+  -- The view switch + image load is asynchronous; wait until darkroom is active AND the
+  -- pixelpipe is ready (a module slider reads a real number, not nan) before returning, so
+  -- the first following adjust actually lands on this image.
+  dtmcp._wait_ready()
+  local result = { opened = image_info(img), view = dt.gui.current_view().id, match_count = #matches }
+  if #matches > 1 then
+    result.ambiguous = true
+    result.other_candidates = candidates_from(matches, 2)
+    result.hint = "several photos match; the first was opened. Call open_in_darkroom again with "
+      .. "image_id (or a folder hint) to open a specific one."
+  end
+  return encode(result)
 end
 
 function dtmcp.get_current_image()
@@ -363,13 +454,19 @@ end
 
 -- Copy the full edit from one photo onto the current image (or the whole selection), via a
 -- temporary style. `from_query` is a filename substring of the source photo.
-function dtmcp.copy_edit(from_query, all_selected)
-  from_query = from_query and from_query:lower() or ""
-  local source
-  for i = 1, #dt.database do
-    if dt.database[i].filename:lower():find(from_query, 1, true) then source = dt.database[i]; break end
+function dtmcp.copy_edit(from_query, all_selected, from_image_id, from_folder)
+  local matches = find_matches(from_query, from_image_id, from_folder)
+  local source = matches[1]
+  if not source then
+    return encode({ error = no_match_error("source image", from_query, from_image_id, from_folder) })
   end
-  if not source then return encode({ error = "no source image matching '" .. from_query .. "'" }) end
+  if #matches > 1 then  -- applying the wrong edit is hard to notice and undo, so never guess
+    return encode({
+      error = #matches .. " photos match '" .. tostring(from_query) .. "'; nothing was changed. "
+        .. "Call again with from_image_id (or from_folder) to choose the source.",
+      code = "ambiguous_source", match_count = #matches, candidates = candidates_from(matches, 1),
+    })
+  end
   local imgs = targets(all_selected)
   if #imgs == 0 then return encode({ error = "no target image" }) end
   local tmp = "__dtmcp_copyedit__"
@@ -379,7 +476,7 @@ function dtmcp.copy_edit(from_query, all_selected)
   for i = 1, #dt.styles do if dt.styles[i].name == tmp then style = dt.styles[i] end end
   for _, img in ipairs(imgs) do dt.styles.apply(style, img) end
   dt.styles.delete(style)
-  return encode({ copied_from = source.filename, count = #imgs })
+  return encode({ copied_from = source.filename, source_id = source.id, count = #imgs })
 end
 
 function dtmcp.create_style_from_current(name, description)
@@ -535,13 +632,11 @@ function dtmcp.get_metadata()
   if not img then return encode({ error = "no image open in the darkroom" }) end
   return encode({
     filename = img.filename,
+    id = img.id, folder = img.path, version = img.duplicate_index,
+    is_raw = img.is_raw, width = img.width, height = img.height, is_altered = img.is_altered,
     title = img.title, creator = img.creator, publisher = img.publisher,
     rights = img.rights, description = img.description,
-    exif = dtmcp._object({
-      maker = img.exif_maker, model = img.exif_model, lens = img.exif_lens,
-      iso = img.exif_iso, aperture = img.exif_aperture, exposure = img.exif_exposure,
-      focal_length = img.exif_focal_length, datetime = img.exif_datetime_taken,
-    }),
+    exif = exif_info(img),
     gps = dtmcp._object({ latitude = img.latitude, longitude = img.longitude, elevation = img.elevation }),
   })
 end
@@ -562,10 +657,10 @@ function dtmcp.list_collection(limit)
   local out = {}
   for i = 1, #dt.collection do
     local img = dt.collection[i]
-    out[#out + 1] = { filename = img.filename, rating = img.rating }
+    out[#out + 1] = { id = img.id, filename = img.filename, folder = img.path, rating = img.rating }
     if #out >= limit then break end
   end
-  return encode({ count = #out, images = out })
+  return encode({ count = #out, total = #dt.collection, images = out })
 end
 
 function dtmcp.get_selection()
@@ -575,11 +670,15 @@ function dtmcp.get_selection()
   return encode({ count = #out, selection = out })
 end
 
-function dtmcp.duplicate_image()
+function dtmcp.duplicate_image(with_edit)
   local img = current_image()
   if not img then return encode({ error = "no image open in the darkroom" }) end
-  local dup = img:duplicate()
-  return encode({ duplicated = img.filename, new_id = dup.id })
+  local dup
+  if with_edit then dup = img:duplicate_with_history() else dup = img:duplicate() end
+  return encode({
+    duplicated = img.filename, source_id = img.id, new_id = dup.id, version = dup.duplicate_index,
+    folder = dup.path, with_edit = with_edit and true or false, is_altered = dup.is_altered,
+  })
 end
 
 function dtmcp.import_images(path)
@@ -596,6 +695,223 @@ function dtmcp.flush_history()
   return dtmcp._with_flushed_history(img, function()
     return encode({ flushed = img.filename })
   end)
+end
+
+-- ---- library: search, collections, film rolls, groups -----------------------
+
+local MAX_LISTED_TAGS = 20
+
+local function user_tag_names(img)
+  local names = {}
+  for _, t in ipairs(img:get_tags()) do
+    if t.name:sub(1, 10) ~= "darktable|" then names[#names + 1] = t.name end  -- hide darktable's own bookkeeping tags
+  end
+  table.sort(names)
+  return names
+end
+
+local function label_names(img)
+  local labels = {}
+  for _, c in ipairs({ "red", "yellow", "green", "blue", "purple" }) do
+    if img[c] then labels[#labels + 1] = c end
+  end
+  return labels
+end
+
+local function search_entry(img, include_tags)
+  local entry = {
+    id = img.id, filename = img.filename, folder = img.path, version = img.duplicate_index,
+    rating = img.rating, labels = label_names(img), is_altered = img.is_altered,
+    exif = exif_info(img),
+  }
+  if include_tags then
+    local names = user_tag_names(img)
+    entry.tags = {}
+    for i = 1, math.min(#names, MAX_LISTED_TAGS) do entry.tags[i] = names[i] end
+    if #names > MAX_LISTED_TAGS then entry.more_tags = #names - MAX_LISTED_TAGS end
+  end
+  return entry
+end
+
+-- Ids of every photo carrying a tag named `name` (or, with `prefix`, one that starts with it).
+-- Walks the tag -> images index instead of asking every photo for its tags.
+local function tagged_ids(name, prefix)
+  local want, ids = name:lower(), {}
+  for i = 1, #dt.tags do
+    local tag = dt.tags[i]
+    local have = tag.name:lower()
+    if have == want or (prefix and have:sub(1, #want) == want) then
+      for j = 1, #tag do ids[tag[j].id] = true end
+    end
+  end
+  return ids
+end
+
+-- Criteria (all optional, AND-combined): filename, folder, min_rating, max_rating, rejected, color,
+-- tag + tag_match ("exact"|"prefix"), camera, lens, iso_min, iso_max, focal_min, focal_max,
+-- date_from, date_to ("YYYY-MM-DD", inclusive), edited. A photo that lacks the data a criterion
+-- needs (no EXIF ISO, no capture date) does not match it.
+function dtmcp.search_images(criteria, limit, include_tags)
+  local c = criteria or {}
+  limit = tonumber(limit) or 50
+  local filename = c.filename and c.filename:lower()
+  local folder = c.folder and slashes(c.folder)
+  local camera = c.camera and c.camera:lower()
+  local lens = c.lens and c.lens:lower()
+  local tag_ids = c.tag and tagged_ids(c.tag, c.tag_match == "prefix")
+  local star_range = c.min_rating ~= nil or c.max_rating ~= nil
+
+  local function matches(img)
+    if filename and not img.filename:lower():find(filename, 1, true) then return false end
+    if folder and not slashes(img.path):find(folder, 1, true) then return false end
+    if tag_ids and not tag_ids[img.id] then return false end
+    local rating = img.rating
+    if c.rejected == true and rating ~= -1 then return false end
+    if (c.rejected == false or (c.rejected == nil and star_range)) and rating == -1 then return false end
+    if c.min_rating and rating < c.min_rating then return false end
+    if c.max_rating and rating > c.max_rating then return false end
+    if c.color and not img[c.color] then return false end
+    if camera and not ((img.exif_maker or "") .. " " .. (img.exif_model or "")):lower():find(camera, 1, true) then
+      return false
+    end
+    if lens and not (img.exif_lens or ""):lower():find(lens, 1, true) then return false end
+    if c.iso_min or c.iso_max then
+      local iso = positive(img.exif_iso)
+      if not iso or (c.iso_min and iso < c.iso_min) or (c.iso_max and iso > c.iso_max) then return false end
+    end
+    if c.focal_min or c.focal_max then
+      local focal = positive(img.exif_focal_length)
+      if not focal or (c.focal_min and focal < c.focal_min) or (c.focal_max and focal > c.focal_max) then
+        return false
+      end
+    end
+    if c.date_from or c.date_to then
+      local day = taken_iso(img)
+      day = day and day:sub(1, 10)
+      if not day or (c.date_from and day < c.date_from) or (c.date_to and day > c.date_to) then return false end
+    end
+    if c.edited ~= nil and (img.is_altered and true or false) ~= c.edited then return false end  -- a query per photo: last
+    return true
+  end
+
+  local out, scanned, truncated = {}, 0, false
+  for i = 1, #dt.database do
+    local img = dt.database[i]
+    scanned = scanned + 1
+    if matches(img) then
+      if #out >= limit then truncated = true; break end  -- one match past the limit is enough to know
+      out[#out + 1] = search_entry(img, include_tags)
+    end
+  end
+  return encode({ matched = #out, truncated = truncated, scanned = scanned, total = #dt.database, images = out })
+end
+
+-- Film rolls (the folders photos were imported from) with their photo counts.
+function dtmcp.list_folders()
+  local out = {}
+  for i = 1, #dt.films do
+    local film = dt.films[i]
+    out[#out + 1] = { id = film.id, path = film.path, count = #film }
+  end
+  table.sort(out, function(a, b) return a.path < b.path end)
+  return encode({ count = #out, folders = out })
+end
+
+-- Collection rule vocabulary (each checked live on darktable 5.6): our name -> darktable property.
+local COLLECT_FIELDS = {
+  folder = "DT_COLLECTION_PROP_FOLDERS", film_roll = "DT_COLLECTION_PROP_FILMROLL",
+  tag = "DT_COLLECTION_PROP_TAG", rating = "DT_COLLECTION_PROP_RATING",
+  color_label = "DT_COLLECTION_PROP_COLORLABEL", camera = "DT_COLLECTION_PROP_CAMERA",
+  lens = "DT_COLLECTION_PROP_LENS", iso = "DT_COLLECTION_PROP_ISO",
+  date = "DT_COLLECTION_PROP_DAY", filename = "DT_COLLECTION_PROP_FILENAME",
+}
+local COLLECT_MODES = {
+  ["and"] = "DT_LIB_COLLECT_MODE_AND", ["or"] = "DT_LIB_COLLECT_MODE_OR",
+  except = "DT_LIB_COLLECT_MODE_AND_NOT",
+}
+
+-- Make the lighttable show the photos selected by `rules` (a list of {field, value, mode}), or
+-- everything when `reset`. darktable's own collection engine does the filtering; an empty rule
+-- list is ignored by darktable (it keeps the old collection), so "all images" is the film-roll
+-- rule "%" that darktable itself starts with.
+function dtmcp.set_collection(rules, reset)
+  local collect = dt.gui.libs.collect
+  if not collect then return encode({ error = "darktable's collections module is not available" }) end
+  local list = {}
+  if reset then
+    local rule = collect.new_rule()
+    rule.item, rule.data, rule.mode = COLLECT_FIELDS.film_roll, "%", COLLECT_MODES["and"]
+    list[1] = rule
+  else
+    for _, r in ipairs(rules or {}) do
+      local item, mode = COLLECT_FIELDS[r.field], COLLECT_MODES[r.mode or "and"]
+      if not item then return encode({ error = "unknown collection field: " .. tostring(r.field) }) end
+      if not mode then return encode({ error = "unknown collection mode: " .. tostring(r.mode) }) end
+      local rule = collect.new_rule()
+      rule.item, rule.data, rule.mode = item, r.value, mode
+      list[#list + 1] = rule
+    end
+    if #list == 0 then return encode({ error = "no rules given" }) end
+  end
+  collect.filter(list)
+  local back, names = {}, {}
+  for name, item in pairs(COLLECT_FIELDS) do names[item] = name end
+  for i, rule in ipairs(collect.filter()) do
+    local mode = tostring(rule.mode)
+    back[i] = {
+      field = names[tostring(rule.item)] or tostring(rule.item), value = rule.data,
+      mode = (mode:find("AND_NOT") and "except") or (mode:find("OR") and "or") or "and",
+    }
+  end
+  return encode({ count = #dt.collection, rules = back })
+end
+
+-- Photos to act on for group_images: explicit ids (in the order given), else the selection, else
+-- the current photo. Returns the list and the ids that matched no photo.
+local function images_for(ids, all_selected)
+  if not ids or #ids == 0 then return targets(all_selected), {} end
+  local want, found = {}, {}
+  for _, id in ipairs(ids) do want[id] = true end
+  for i = 1, #dt.database do
+    local img = dt.database[i]
+    if want[img.id] then found[img.id] = img end
+  end
+  local out, missing = {}, {}
+  for _, id in ipairs(ids) do
+    if found[id] then out[#out + 1] = found[id] else missing[#missing + 1] = id end
+  end
+  return out, missing
+end
+
+local function group_report(img)
+  -- Virtual copies belong to their original's group, so a group can be large: list the first few.
+  local members = img:get_group_members()
+  local list = {}
+  for i = 1, math.min(#members, 50) do list[i] = brief(members[i]) end
+  return { leader = brief(members.leader), member_count = #members, members = list }
+end
+
+-- action: "get" (the group of the first photo), "group" (join every other photo to the first
+-- photo's group), "ungroup" (take each photo out of its group), "set_leader" (make the first
+-- photo its group's leader).
+function dtmcp.group_images(action, ids, all_selected)
+  local imgs, missing = images_for(ids, all_selected)
+  if #missing > 0 then return encode({ error = "no image with id " .. table.concat(missing, ", ") }) end
+  if #imgs == 0 then return encode({ error = "no image to act on: open one, select some, or pass image_ids" }) end
+  if action == "get" then
+    return encode({ action = action, group = group_report(imgs[1]) })
+  elseif action == "set_leader" then
+    imgs[1]:make_group_leader()
+    return encode({ action = action, group = group_report(imgs[1]) })
+  elseif action == "group" then
+    if #imgs < 2 then return encode({ error = "grouping needs at least two photos" }) end
+    for i = 2, #imgs do imgs[i]:group_with(imgs[1]) end
+    return encode({ action = action, grouped = #imgs - 1, group = group_report(imgs[1]) })
+  elseif action == "ungroup" then
+    for _, img in ipairs(imgs) do img:group_with(nil) end
+    return encode({ action = action, ungrouped = #imgs })
+  end
+  return encode({ error = "unknown group action: " .. tostring(action) })
 end
 
 -- ---- sidecar round trip (drawn masks, retouch) ------------------------------

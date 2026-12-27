@@ -58,7 +58,9 @@ def _guard(call) -> dict[str, Any]:
     # A Lua-level failure comes back as {"error": ...}; surface it as a diagnosable not-ok result.
     if isinstance(result, dict) and "error" in result and "ok" not in result:
         payload = {"ok": False, "error": "darktable_error", "message": result["error"]}
-        for key in ("where", "steps", "failed_at", "created", "skipped", "failed"):
+        if isinstance(result.get("code"), str):  # a more specific machine-readable error (e.g. ambiguous_source)
+            payload["error"] = result["code"]
+        for key in ("where", "steps", "failed_at", "created", "skipped", "failed", "match_count", "candidates"):
             if key in result:
                 payload[key] = result[key]
         return payload
@@ -164,17 +166,30 @@ def list_images(filter: str = "", limit: int = 50) -> dict[str, Any]:
 
 
 @mcp.tool()
-@_text_args("query")
-def open_in_darkroom(query: str) -> dict[str, Any]:
-    """Open the first photo whose filename contains `query` in the darkroom so edits are visible."""
-    if not query.strip():
-        return {"ok": False, "error": "bad_query", "message": "query must not be empty"}
-    return _guard(lambda: bridge.call("open_in_darkroom", query))
+@_text_args("query", "folder")
+def open_in_darkroom(query: str = "", image_id: int | None = None, folder: str = "") -> dict[str, Any]:
+    """Open a photo in the darkroom so edits are visible, and make it the photo edits apply to.
+
+    query: a filename substring. If several library photos match, the first is opened and the
+    result lists `match_count` and `other_candidates` (id, filename, folder, version) with
+    `ambiguous: true` -- check that the right one is open.
+    image_id: the exact photo to open (ids come from `search_images`, `list_images`, `list_collection`
+    or `duplicate_image`); needed to open a virtual copy, since copies share the original's filename.
+    folder: optional folder-path substring to narrow a filename query (e.g. "2024-06-wedding").
+    """
+    if image_id is not None:
+        error = _bad_int(image_id, "image_id", 1, 2**31 - 1)
+        if error:
+            return error
+    elif not query.strip():
+        return {"ok": False, "error": "bad_query", "message": "query must not be empty (or pass image_id)"}
+    return _guard(lambda: bridge.call("open_in_darkroom", query, *_trim_none(image_id, folder or None)))
 
 
 @mcp.tool()
 def get_current_image() -> dict[str, Any]:
-    """Report the photo currently open in the darkroom (the one edits apply to)."""
+    """Report the photo currently open in the darkroom (the one edits apply to): id, filename,
+    folder, rating, raw?, size, edited?, and key EXIF (ISO, aperture, shutter, focal length)."""
     return _guard(lambda: bridge.call("get_current_image"))
 
 
@@ -340,15 +355,24 @@ def delete_style(name: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-@_text_args("from_query")
-def copy_edit(from_query: str, all_selected: bool = False) -> dict[str, Any]:
+@_text_args("from_query", "from_folder")
+def copy_edit(from_query: str = "", all_selected: bool = False, from_image_id: int | None = None,
+              from_folder: str = "") -> dict[str, Any]:
     """Copy the full edit from one photo onto the current photo (or the whole selection).
 
     from_query: a filename substring of the photo whose edit you want to copy.
+    If more than one library photo matches, nothing is changed and the error lists the
+    `candidates` (id, filename, folder, version); repeat the call with `from_image_id` (exact) or
+    `from_folder` (folder-path substring) to say which one.
     """
-    if not from_query.strip():
-        return {"ok": False, "error": "bad_query", "message": "query must not be empty"}
-    return _guard(lambda: bridge.call("copy_edit", from_query, all_selected))
+    if from_image_id is not None:
+        error = _bad_int(from_image_id, "from_image_id", 1, 2**31 - 1)
+        if error:
+            return error
+    elif not from_query.strip():
+        return {"ok": False, "error": "bad_query", "message": "query must not be empty (or pass from_image_id)"}
+    return _guard(lambda: bridge.call("copy_edit", from_query, all_selected,
+                                      *_trim_none(from_image_id, from_folder or None)))
 
 
 @mcp.tool()
@@ -473,7 +497,8 @@ def set_metadata(field: str, value: str) -> dict[str, Any]:
 
 @mcp.tool()
 def get_metadata() -> dict[str, Any]:
-    """Get the current photo's metadata (title/creator/...), key EXIF, and GPS location."""
+    """Get the current photo's metadata (title/creator/...), EXIF (camera, lens, ISO, aperture,
+    shutter, focal length, capture time), state (id, folder, raw?, size, edited?) and GPS location."""
     return _guard(lambda: bridge.call("get_metadata"))
 
 
@@ -492,7 +517,11 @@ def set_location(latitude: float, longitude: float, elevation: float | None = No
 
 @mcp.tool()
 def list_collection(limit: int = 100) -> dict[str, Any]:
-    """List the photos in darktable's current collection (the active lighttable filter)."""
+    """List the photos in darktable's current collection (the active lighttable filter), with ids.
+
+    Change the collection with `set_collection`; use this to confirm what a batch tool with
+    `all_selected=true` will see.
+    """
     error = _bad_int(limit, "limit", 1, 1000, clamp=True)
     if error:
         return error
@@ -507,9 +536,16 @@ def get_selection() -> dict[str, Any]:
 
 
 @mcp.tool()
-def duplicate_image() -> dict[str, Any]:
-    """Create a virtual copy (duplicate) of the current photo with its own independent edits."""
-    return _guard(lambda: bridge.call("duplicate_image"))
+def duplicate_image(with_edit: bool = False) -> dict[str, Any]:
+    """Create a virtual copy of the current photo; returns the copy's `new_id`.
+
+    with_edit=false (default): the copy starts unedited. with_edit=true: the copy keeps the
+    current edit, so you can try a variation (an A/B variant) without losing the original.
+    Open the copy with `open_in_darkroom(image_id=new_id)`; copies share the original's filename.
+    """
+    if not isinstance(with_edit, bool):
+        return {"ok": False, "error": "bad_with_edit", "message": "with_edit must be true or false"}
+    return _guard(lambda: bridge.call("duplicate_image", *_trim_none(with_edit or None)))
 
 
 @mcp.tool()
@@ -520,6 +556,267 @@ def import_images(path: str) -> dict[str, Any]:
     if error:
         return error
     return _guard(lambda: bridge.call("import_images", path))
+
+
+# -- finding photos: search, collections, film rolls, groups ---------------
+
+def _trim_none(*values: Any) -> tuple[Any, ...]:
+    """Drop trailing None values so optional bridge arguments are only sent when used."""
+    items = list(values)
+    while items and items[-1] is None:
+        items.pop()
+    return tuple(items)
+
+
+def _bad_number(value: Any, name: str, low: float, high: float) -> dict[str, Any] | None:
+    """Return an error payload unless `value` is a finite real number (not bool) within low..high."""
+    import math
+
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            or not low <= value <= high):
+        return {"ok": False, "error": f"bad_{name}", "message": f"{name} must be a number from {low:g} to {high:g}"}
+    return None
+
+
+def _bad_flag(value: Any, name: str) -> dict[str, Any] | None:
+    if value is not None and not isinstance(value, bool):
+        return {"ok": False, "error": f"bad_{name}", "message": f"{name} must be true or false"}
+    return None
+
+
+def _bad_day(value: Any, name: str) -> dict[str, Any] | None:
+    """A date criterion: empty (unset) or a real calendar date written YYYY-MM-DD."""
+    from datetime import date
+
+    error = _bad_text(value, name, 10)
+    if error or not value:
+        return error
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise ValueError(value)
+        date.fromisoformat(value)
+    except ValueError:
+        return {"ok": False, "error": f"bad_{name}", "message": f"{name} must be a real date written YYYY-MM-DD"}
+    return None
+
+
+def _bad_range(low: Any, high: Any, low_name: str, high_name: str) -> dict[str, Any] | None:
+    if low is not None and high is not None and low > high:
+        return {"ok": False, "error": "bad_range", "message": f"{low_name} must not be greater than {high_name}"}
+    return None
+
+
+_TAG_MATCHES = ("exact", "prefix")
+
+
+@mcp.tool()
+def search_images(
+    filename: str = "", folder: str = "", min_rating: int | None = None, max_rating: int | None = None,
+    rejected: bool | None = None, color: str = "", tag: str = "", tag_match: str = "exact",
+    camera: str = "", lens: str = "", iso_min: int | None = None, iso_max: int | None = None,
+    focal_min: float | None = None, focal_max: float | None = None, date_from: str = "",
+    date_to: str = "", edited: bool | None = None, limit: int = 50, include_tags: bool = True,
+) -> dict[str, Any]:
+    """Find library photos by what they are: rating, labels, tags, camera, lens, ISO, date, edit state.
+
+    Use this to answer "which photos are ...?" before acting on them. Every argument is optional and
+    they combine with AND; text matches ignore case. Each result has id, filename, folder, version
+    (0 = the original, 1+ = virtual copies), rating, labels, is_altered (has an edit), tags and EXIF
+    (maker, model, lens, iso, aperture, shutter, focal_length, ISO capture datetime). Photos
+    missing the data a criterion needs (e.g. no capture date) do not match it.
+
+    filename / folder: substrings of the file name / folder path.
+    min_rating / max_rating: star range 0-5 (rejected photos are left out unless `rejected=true`).
+    rejected: true = only rejected photos, false = leave them out.
+    color: red, yellow, green, blue or purple.
+    tag: a tag name; tag_match "exact" (default) or "prefix" (also matches tags starting with the
+    text, e.g. tag "places|" with "prefix" finds everything under the places hierarchy).
+    camera / lens: substrings of "maker model" / the lens name.
+    iso_min / iso_max, focal_min / focal_max: inclusive ranges (focal length in mm).
+    date_from / date_to: capture dates, YYYY-MM-DD, inclusive.
+    edited: true = only photos that have been edited, false = only untouched ones.
+    limit: 1-500 (default 50). The result says `truncated: true` when more photos match; narrow the
+    criteria or raise the limit. include_tags=false skips the tag lookup for returned photos.
+
+    To act on what you found, open one with `open_in_darkroom(image_id=...)`, or make the lighttable
+    show a set with `set_collection` and use `all_selected=true` tools.
+    """
+    for value, name, longest in ((filename, "filename", 255), (folder, "folder", 1024), (color, "color", 20),
+                                 (tag, "tag", 255), (camera, "camera", 255), (lens, "lens", 255),
+                                 (tag_match, "tag_match", 20)):
+        error = _bad_text(value, name, longest)
+        if error:
+            return error
+    for value, name, low, high in ((min_rating, "min_rating", 0, 5), (max_rating, "max_rating", 0, 5),
+                                   (iso_min, "iso_min", 0, 10_000_000), (iso_max, "iso_max", 0, 10_000_000)):
+        if value is not None and _bad_int(value, name, low, high):
+            return {"ok": False, "error": f"bad_{name}", "message": f"{name} must be an integer from {low} to {high}"}
+    for value, name in ((focal_min, "focal_min"), (focal_max, "focal_max")):
+        if value is not None:
+            error = _bad_number(value, name, 0, 100_000)
+            if error:
+                return error
+    error = (_bad_flag(rejected, "rejected") or _bad_flag(edited, "edited") or _bad_flag(include_tags, "include_tags")
+             or _bad_int(limit, "limit", 1, 500, clamp=True) or _bad_day(date_from, "date_from")
+             or _bad_day(date_to, "date_to") or _bad_range(min_rating, max_rating, "min_rating", "max_rating")
+             or _bad_range(iso_min, iso_max, "iso_min", "iso_max")
+             or _bad_range(focal_min, focal_max, "focal_min", "focal_max")
+             or _bad_range(date_from or None, date_to or None, "date_from", "date_to"))
+    if error:
+        return error
+    if color and color.lower() not in controls.COLOR_LABELS:
+        return {"ok": False, "error": "bad_color", "message": f"color must be one of {sorted(controls.COLOR_LABELS)}"}
+    if tag_match not in _TAG_MATCHES:
+        return {"ok": False, "error": "bad_tag_match", "message": f"tag_match must be one of {list(_TAG_MATCHES)}"}
+    if rejected is True and (min_rating is not None or max_rating is not None):
+        return {"ok": False, "error": "conflicting_criteria",
+                "message": "rejected=true cannot be combined with min_rating/max_rating (rejected photos have no stars)"}
+    limit = max(1, min(limit, 500))
+
+    candidates = {
+        "filename": filename, "folder": folder, "min_rating": min_rating, "max_rating": max_rating,
+        "rejected": rejected, "color": color.lower(), "tag": tag, "tag_match": tag_match if tag else "",
+        "camera": camera, "lens": lens, "iso_min": iso_min, "iso_max": iso_max, "focal_min": focal_min,
+        "focal_max": focal_max, "date_from": date_from, "date_to": date_to, "edited": edited,
+    }
+    criteria = {key: value for key, value in candidates.items() if value is not None and value != ""}
+    response = _guard(lambda: bridge.call("search_images", criteria, limit, include_tags))
+    if response.get("ok") and isinstance(response.get("result"), dict):
+        response["result"]["criteria"] = criteria
+    return response
+
+
+# What `set_collection` accepts, checked live against darktable 5.6 (see tests/test_library.py).
+_COLLECTION_FIELDS = ("folder", "film_roll", "tag", "rating", "color_label", "camera", "lens", "iso",
+                      "date", "filename")
+_COLLECTION_MODES = ("and", "or", "except")
+_COMPARE = r"(?:>=|<=)?"
+_COLLECTION_VALUE_PATTERNS = {
+    "rating": re.compile(rf"{_COMPARE}-?[0-5]|\[-?[0-5];[0-5]\]"),
+    "iso": re.compile(rf"{_COMPARE}\d{{1,8}}|\[\d{{1,8}};\d{{1,8}}\]"),
+    "date": re.compile(rf"{_COMPARE}\d{{4}}-\d{{2}}-\d{{2}}|\[\d{{4}}-\d{{2}}-\d{{2}};\d{{4}}-\d{{2}}-\d{{2}}\]"),
+}
+
+
+def _collection_rule(rule: Any, index: int) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
+    """Validate one rule and translate its value to darktable's syntax."""
+    def bad(message: str) -> tuple[None, dict[str, Any]]:
+        return None, {"ok": False, "error": "bad_rules", "message": f"rule {index + 1}: {message}"}
+
+    if not isinstance(rule, dict) or set(rule) - {"field", "value", "mode"}:
+        return bad('each rule must be an object with "field", "value" and optional "mode"')
+    field, value, mode = rule.get("field"), rule.get("value"), rule.get("mode", "and")
+    if field not in _COLLECTION_FIELDS:
+        return bad(f"field must be one of {list(_COLLECTION_FIELDS)}")
+    if mode not in _COLLECTION_MODES:
+        return bad(f"mode must be one of {list(_COLLECTION_MODES)}")
+    if not isinstance(value, str) or not value.strip() or len(value) > 255:
+        return bad("value must be text of 1 to 255 characters")
+    value = value.strip()
+    pattern = _COLLECTION_VALUE_PATTERNS.get(field)
+    if pattern and not pattern.fullmatch(value):
+        examples = {"rating": '"3", ">=3", "-1" (rejected), "[2;4]"', "iso": '"400", ">=1600", "[100;800]"',
+                    "date": '"2024-06-01", ">=2024-06-01", "[2024-06-01;2024-06-30]"'}[field]
+        return bad(f"{field} value must look like {examples}")
+    if field == "color_label" and value.lower() not in controls.COLOR_LABELS:
+        return bad(f"color_label value must be one of {sorted(controls.COLOR_LABELS)}")
+    if field == "date":
+        from datetime import date
+
+        try:
+            for day in re.findall(r"\d{4}-\d{2}-\d{2}", value):
+                date.fromisoformat(day)
+        except ValueError:
+            return bad("date value contains a day that does not exist")
+        value = value.replace("-", ":")  # darktable writes dates as YYYY:MM:DD
+    elif field == "color_label":
+        value = value.lower()
+    elif field in ("camera", "lens") and "%" not in value:
+        value = f"%{value}%"  # darktable matches these as a whole; wildcards make it a substring
+    return {"field": field, "value": value, "mode": mode}, None
+
+
+@mcp.tool()
+def set_collection(rules: list[dict[str, str]] | None = None, reset: bool = False) -> dict[str, Any]:
+    """Make the lighttable show a filtered set of photos, using darktable's own collection rules.
+
+    Use this to pick the photos a batch tool should act on: set the collection, check it with
+    `list_collection`, then use `all_selected=true` tools on a selection. Pass `reset=true` (no
+    rules) to go back to all images. Use `search_images` instead when you only need to look.
+
+    rules: a list of {"field", "value", "mode"}; each rule is combined with the ones before it by
+    mode "and" (default; both must hold), "or" (either), or "except" (leave these out).
+    Fields and values:
+    - folder: a folder path; end it with "*" to include sub-folders. film_roll: the same, exact.
+    - tag: a tag name; "places|%" = everything below the "places" tag.
+    - rating: "3", ">=3", "[2;4]" or "-1" (rejected). Note "<=2" also includes rejected photos.
+    - color_label: red/yellow/green/blue/purple.
+    - camera / lens: text matched anywhere in the name.
+    - iso: "400", ">=1600", "[100;800]".
+    - date (capture day): "2024-06-01", ">=2024-06-01", "[2024-06-01;2024-06-30]".
+    - filename: text matched anywhere in the file name.
+    Example: [{"field": "folder", "value": "/photos/2024-06*"}, {"field": "rating", "value": ">=3"},
+    {"field": "color_label", "value": "red", "mode": "except"}]. At most 10 rules.
+
+    darktable applies these itself, so edge cases follow its rules (e.g. photos with no ISO count
+    as ISO 0). Returns the number of photos now in the collection and the rules darktable reports.
+    """
+    if not isinstance(reset, bool):
+        return {"ok": False, "error": "bad_reset", "message": "reset must be true or false"}
+    if reset:
+        if rules:
+            return {"ok": False, "error": "bad_rules", "message": "pass either rules or reset=true, not both"}
+        return _guard(lambda: bridge.call("set_collection", None, True))
+    if not isinstance(rules, list) or not 1 <= len(rules) <= 10:
+        return {"ok": False, "error": "bad_rules", "message": "rules must be a list of 1 to 10 rules (or use reset=true)"}
+    checked = []
+    for index, rule in enumerate(rules):
+        converted, error = _collection_rule(rule, index)
+        if error:
+            return error
+        checked.append(converted)
+    return _guard(lambda: bridge.call("set_collection", checked))
+
+
+@mcp.tool()
+def list_folders() -> dict[str, Any]:
+    """List the film rolls (folders photos were imported from) with their photo counts.
+
+    Use this to learn what folders exist; pass a path to `set_collection` (field "folder") or a
+    fragment of it to `search_images(folder=...)`.
+    """
+    return _guard(lambda: bridge.call("list_folders"))
+
+
+_GROUP_ACTIONS = ("get", "group", "ungroup", "set_leader")
+
+
+@mcp.tool()
+def group_images(action: str, image_ids: list[int] | None = None, all_selected: bool = False) -> dict[str, Any]:
+    """Group photos (e.g. a burst or bracket set) so darktable collapses them behind one leader.
+
+    action:
+    - "group": put every photo after the first into the first photo's group (needs 2 or more).
+    - "ungroup": take each photo out of its group.
+    - "set_leader": make the first photo the leader (the one shown when the group is collapsed).
+    - "get": report the first photo's group (leader and members); changes nothing.
+    Which photos: `image_ids` (ids from `search_images`/`list_collection`, in order), else the
+    lighttable selection with all_selected=true, else the current darkroom photo.
+    Virtual copies (see `duplicate_image`) already belong to their original's group, so a group
+    can be large: the result gives `member_count` and the first 50 members.
+    Grouping only changes what the lighttable shows when its grouping switch (the "G" button) is on.
+    """
+    if action not in _GROUP_ACTIONS:
+        return {"ok": False, "error": "bad_action", "message": f"action must be one of {list(_GROUP_ACTIONS)}"}
+    if image_ids is not None:
+        if (not isinstance(image_ids, list) or not 1 <= len(image_ids) <= 500
+                or any(_bad_int(i, "image_ids", 1, 2**31 - 1) for i in image_ids)):
+            return {"ok": False, "error": "bad_image_ids",
+                    "message": "image_ids must be a list of 1 to 500 integer photo ids"}
+        image_ids = list(dict.fromkeys(image_ids))  # a photo listed twice is still one photo
+    if not isinstance(all_selected, bool):
+        return {"ok": False, "error": "bad_all_selected", "message": "all_selected must be true or false"}
+    return _guard(lambda: bridge.call("group_images", action, image_ids, all_selected))
 
 
 @mcp.tool()
