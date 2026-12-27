@@ -178,8 +178,25 @@ before placing anything, and again afterwards to confirm it landed.
   `clone` when an exact copy is needed. Radius slightly larger than the defect. Give
   `source_x`/`source_y` in a clean area of similar texture nearby; the default is just beside the
   spot. Several spots in one call is cheaper than one call each.
-- `list_masks` shows what is in place; `clear_mask(module)` removes a mask
-  (`clear_mask("retouch")` removes all spots).
+- `set_blend(module, opacity=..)` mixes a module's effect in at 0-100%: the easy way to say "a bit
+  less", "half as strong" or "subtle" about an effect that is already on, without redoing its control.
+  It needs no mask. `blend_mode` ("multiply", "screen", "overlay", "softlight", ...) changes how the
+  effect combines with the photo; scene-referred modules (exposure, color balance rgb, sigmoid)
+  offer only normal/multiply/difference/average/addition/subtract, and unavailable modes are refused.
+  After a mask exists, `mask_blur` (px) softens its edge, `mask_feather` (px) softens it along the
+  photo's edges, `mask_contrast`/`mask_brightness` (-100..100) harden/soften or grow/shrink it.
+- `add_parametric_mask(module, channel, low, high)` limits a module by tone or colour instead of by
+  position, so it follows the picture itself. Prefer it to a drawn mask when the request names a
+  tone or colour rather than a place: "lift the shadows" = luminance 0-35, "recover the highlights" =
+  luminance 70-100, "boost only the greens" = hue 90-150, "warm the skin" = hue 15-45,
+  "saturate only the dull colours" = chroma 0-30. Prefer a drawn mask when it names a place ("the
+  left side", "his face"). Use both together for "the shadows in the lower half": the module then
+  affects only what is inside the shapes AND inside the range. For a hue range that must exclude
+  greys add a second call with `channel="chroma", low=10, high=100`. Keep `soft` at its default or
+  larger; hard edges show.
+- `list_masks` shows what is in place (shapes, opacity, blend mode, tone/colour ranges);
+  `clear_mask(module)` removes a mask (`kind="drawn"` or `"parametric"` removes just that part;
+  `clear_mask("retouch")` removes all spots).
 - If a result includes `warnings` (rotate/perspective or lens correction active), positions are
   approximate: verify with `get_preview` and adjust.
 

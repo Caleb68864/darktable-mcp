@@ -285,9 +285,11 @@ accounted for. To place shapes accurately: `get_preview(grid=true)`, zoom into s
 | Tool | Parameters | Description |
 |---|---|---|
 | `add_mask` | `module`, `shapes`, `invert=false`, `replace=false` | Limit a module (e.g. `exposure`, `color_balance`) to drawn shapes: `circle`, `ellipse`, `polygon` or `gradient`, each with optional `feather`, `opacity` and `combine`. The module must already be part of the edit. |
-| `clear_mask` | `module` | Remove a module's drawn mask. `clear_mask("retouch")` removes every retouch spot. |
-| `list_masks` | — | List modules that carry drawn masks or retouch spots, with shape positions. |
+| `clear_mask` | `module`, `kind="all"` | Remove a module's mask: `kind` `all` (default), `drawn` or `parametric`. `clear_mask("retouch")` removes every retouch spot. |
+| `list_masks` | — | List modules that carry masks, retouch spots or a changed opacity/blend mode: shape positions, blend settings and tone/colour ranges. |
 | `retouch` | `spots`, `replace=false` | Remove blemishes, dust and distractions: each spot is a circle/ellipse/polygon with `mode` `heal` (default), `clone`, `blur` or `fill`, and an optional `source_x`/`source_y`. |
+| `set_blend` | `module`, `opacity`, `blend_mode`, `mask_feather`, `mask_blur`, `mask_contrast`, `mask_brightness` | Change how a module is mixed in: opacity 0-100 %, a blend mode (`normal`, `multiply`, `screen`, `overlay`, `softlight`, `hardlight`, `lighten`, `darken`, `difference`, `average`, `addition`, `subtract`; scene-referred modules offer only `normal`, `multiply`, `difference`, `average`, `addition`, `subtract`), and, for a module with a mask, feather/blur/contrast/brightness of the mask edge. Only the arguments given change. |
+| `add_parametric_mask` | `module`, `channel`, `low`, `high`, `soft`, `invert=false`, `replace=false` | Limit a module to a tone or colour range of its own input: `channel` `luminance` (0-100), `hue` (colour wheel 0-360, `low` > `high` wraps through red) or `chroma` (0-100; hue and chroma for scene-referred RGB modules). Combines with a drawn mask (both must apply) and with other channels. |
 
 darktable's Lua API cannot draw shapes, so these tools edit a copy of the photo's XMP sidecar and
 load it back into the live session (one undo step in darktable). This needs darktable's "write
