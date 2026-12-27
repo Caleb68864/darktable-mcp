@@ -422,14 +422,16 @@ Edit one photo well, then give the rest of a set the same look. Read `safe-exper
 4. Copy, per photo (works with no selection): `open_in_darkroom(image_id=42)` then
    `copy_modules(from_image_id=7, modules=["exposure", "color_balance", "filmic"])`. Then
    `get_preview()` on it and fix per-photo differences with `set_control`.
-5. Copy to many at once: `copy_modules(from_image_id=7, modules=["color_balance"], all_selected=true)`
-   acts on the LIGHTTABLE selection. `set_collection(rules=[{"field": "folder", "value": "/photos/2024-06*"}])`
-   changes what the lighttable shows but does not select; `get_selection` tells what is selected, and
-   if it is not your set, ask the user to select the photos (no tool selects them). All targets are
-   checked first and nothing is applied if one is refused; read `results` for each photo.
+5. Copy to many at once: `select_images(image_ids=[42, 43, 44])` (ids from `search_images`), then
+   `copy_modules(from_image_id=7, modules=["color_balance"], all_selected=true)`. `set_collection` alone
+   changes what the lighttable shows but does not select; follow it with
+   `select_images(whole_collection=true)` to take everything shown. `get_selection` tells what is
+   selected. All targets are checked first and nothing is applied if one is refused; read `results`.
 6. Verify on at least two frames, a dark one and a bright one: `open_in_darkroom(image_id=...)`,
    `get_preview()`.
-7. Alternatives that copy the ENTIRE edit: `copy_edit(from_image_id=7)` and a style
+7. Deliver the set: `export_images("/photos/out", all_selected=true, max_size=2560)` writes one file
+   per selected photo (or pass `image_ids`); existing files are skipped unless `overwrite=true`.
+8. Alternatives that copy the ENTIRE edit: `copy_edit(from_image_id=7)` and a style
    (`create_style_from_current("Wedding look")`, then `apply_style`). Read the warning below first.
 
 ## What to copy and what not
@@ -458,7 +460,8 @@ Edit one photo well, then give the rest of a set the same look. Read `safe-exper
 
 ## Common mistakes
 - Copying onto the wrong photo: with `all_selected=false` the target is the photo open in the darkroom.
-- Assuming `set_collection` selected the photos.
+- Assuming `set_collection` selected the photos (use `select_images`).
+- Selecting before `open_in_darkroom`: opening a photo resets the selection to that photo.
 - Copying a mask-bound look to frames where the subject sits elsewhere.
 - Not looking at the results: every photo is reported in `results`.
 - `copy_edit` for an edit that contains drawn masks (see above).

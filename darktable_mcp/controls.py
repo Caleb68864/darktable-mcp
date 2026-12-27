@@ -458,7 +458,8 @@ before placing anything, and again afterwards to confirm it landed.
 
 ## Organizing photos (not editing)
 Beyond editing, you can manage the library. These act on the current darkroom photo by default;
-pass `all_selected=true` to act on the whole lighttable selection (see `get_selection`).
+pass `all_selected=true` to act on the whole lighttable selection (choose it with `select_images`,
+read it with `get_selection`). `export_images(folder, ...)` exports the selection or a list of ids.
 - `set_rating(-1..5)` — reject (-1) or 0-5 stars. `get_labels` reads rating + color labels.
 - `set_color_label(color, on)` — red/yellow/green/blue/purple flags for sorting.
 - `add_tag(tag)` / `remove_tag(tag)` / `get_tags` — keyword tags (created on demand).

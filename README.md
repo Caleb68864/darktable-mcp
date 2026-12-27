@@ -235,7 +235,7 @@ right controls.
 
 ## Tools reference
 
-The server exposes **65 tools**. All editing/organizing tools act on the photo currently open in
+The server exposes **67 tools**. All editing/organizing tools act on the photo currently open in
 the darkroom by default; those noted below accept `all_selected=true` to act on the entire
 lighttable selection instead.
 
@@ -376,6 +376,7 @@ horizontal edge.
 | `list_images` | `filter=""`, `limit=50` | List photos in the library, optionally filtered by a filename substring. |
 | `list_collection` | `limit=100` | List photos (with ids and folders) in darktable's current collection (the active lighttable filter). |
 | `get_selection` | — | List the photos currently selected in the lighttable. |
+| `select_images` | `image_ids=None`, `mode="replace"`, `whole_collection=false` | Choose the lighttable selection (ids from `search_images`, or everything the lighttable shows), so `all_selected=true` tools act on exactly those photos. `mode`: replace/add/remove/clear. |
 | `duplicate_image` | `with_edit=false` | Create a virtual copy of the current photo and return its `new_id`. `with_edit=true` keeps the current edit (an A/B variant); open the copy with `open_in_darkroom(image_id=new_id)`. |
 | `import_images` | `path` | Import a photo file or a whole folder into the library. |
 | `search_images` | `filename`, `folder`, `min_rating`, `max_rating`, `rejected`, `color`, `tag`, `tag_match="exact"`, `camera`, `lens`, `iso_min`, `iso_max`, `focal_min`, `focal_max`, `date_from`, `date_to`, `edited`, `limit=50`, `include_tags=true` | Find photos by what they are (all criteria optional, AND-combined). Returns up to `limit` (max 500) entries with id, filename, folder, version, rating, color labels, tags, `is_altered` and EXIF, plus `matched`, `truncated` and `scanned`. Searches ~2,000 photos in well under a second. |
@@ -383,6 +384,7 @@ horizontal edge.
 | `list_folders` | — | List the film rolls (folders photos were imported from) with photo counts. |
 | `group_images` | `action`, `image_ids=None`, `all_selected=false` | `group` / `ungroup` / `set_leader` / `get` for burst and bracket groups, on the given ids, the selection or the current photo. |
 | `export_image` | `path`, `format="jpeg"`, `max_size=0`, `overwrite=false` | Export the current edited photo to a real file from inside the GUI. `format`: jpeg/png/tiff. `max_size`: cap the long edge in pixels (`0` = full resolution). The parent folder must already exist. Existing files are refused unless `overwrite=true`. Full-res GUI exports crashed darktable 5.6.2 on Linux — prefer `export_headless`. |
+| `export_images` | `folder`, `image_ids=None`, `all_selected=false`, `format="jpeg"`, `max_size=0`, `overwrite=false` | Export several photos, each with its edit, into one existing folder (named after each photo). Give `image_ids` or `all_selected=true`; existing files are skipped unless `overwrite=true`. |
 
 ### Headless rendering & culling (darktable-cli)
 
