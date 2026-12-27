@@ -62,6 +62,25 @@ CONTROLS: dict[str, str] = {
     "brilliance_shadows": "iop/colorbalancergb/brilliance/shadows",
     "brilliance_midtones": "iop/colorbalancergb/brilliance/mid-tones",
     "brilliance_highlights": "iop/colorbalancergb/brilliance/highlights",
+    # tone equalizer: nine exposure bands (the mask exposure each one acts on), then the mask settings
+    "tone_blacks": "iop/toneequal/simple/-8 EV",
+    "tone_deep_shadows": "iop/toneequal/simple/-7 EV",
+    "tone_shadows": "iop/toneequal/simple/-6 EV",
+    "tone_light_shadows": "iop/toneequal/simple/-5 EV",
+    "tone_midtones": "iop/toneequal/simple/-4 EV",
+    "tone_dark_highlights": "iop/toneequal/simple/-3 EV",
+    "tone_highlights": "iop/toneequal/simple/-2 EV",
+    "tone_whites": "iop/toneequal/simple/-1 EV",
+    "tone_speculars": "iop/toneequal/simple/+0 EV",
+    "tone_mask_exposure": "iop/toneequal/mask exposure compensation",
+    "tone_mask_contrast": "iop/toneequal/mask contrast compensation",
+    "tone_smoothing": "iop/toneequal/smoothing diameter",
+    "tone_feathering": "iop/toneequal/edges refinement@<feathering",
+    # color equalizer options (the per-hue sliders are driven by the `color_equalizer` tool)
+    "color_white_level": "iop/colorequal/white level",
+    "color_hue_curve": "iop/colorequal/hue curve",
+    "color_threshold": "iop/colorequal/saturation threshold",
+    "color_contrast": "iop/colorequal/contrast",
 }
 
 # Slider ranges used to convert darktable's normalized readback into real units.
@@ -84,7 +103,72 @@ MODULES: dict[str, str] = {
     "vignette": "vignette",
     "grain": "grain",
     "agx": "agx",
+    "tone_equalizer": "toneequal",
+    "color_equalizer": "colorequal",
 }
+
+# Tone equalizer: the nine bands in order, with the exposure (EV below white, in the module's mask) each
+# one is centred on. `tone_equalizer` drives three named zones that fall off smoothly over these bands.
+TONE_BANDS: tuple[str, ...] = (
+    "tone_blacks", "tone_deep_shadows", "tone_shadows", "tone_light_shadows", "tone_midtones",
+    "tone_dark_highlights", "tone_highlights", "tone_whites", "tone_speculars",
+)
+TONE_BAND_EV: tuple[float, ...] = (-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0)
+# Zone centres on the mask scale: darktable's own auto-fit spreads 90% of a photo's tones over -7..-1 EV
+# with the middle at -4, so these are the dark end, the middle and the bright end of a fitted photo.
+TONE_ZONES: dict[str, float] = {"shadows": -7.0, "midtones": -4.0, "highlights": -1.0}
+TONE_ZONE_SPAN = 3.0   # a zone fades out linearly over this many EV; the outer two stay full beyond their centre
+TONE_BAND_LIMIT = 2.0  # each band slider is limited to +-2 EV
+# Measured on real photos (JPEG test images fitted with darktable's own wands, 0.5 to 2 EV in each range): the
+# tone a pixel ends up at rises more slowly than the plain band-to-band change suggests, by about this factor
+# (1.7 to 2.8 observed; the larger end is lifting shadows or lowering midtones), and by a further factor
+# 2**(mask contrast in EV). An estimate: tones inverted from about 1.0 and came close to it from about 0.9.
+TONE_SLOPE_FACTOR = 2.3
+
+# Colour equalizer hues (the nodes of the module) and a few plain-language names for them.
+COLOR_HUES: tuple[str, ...] = ("red", "orange", "yellow", "green", "cyan", "blue", "lavender", "magenta")
+COLOR_ALIASES: dict[str, str] = {
+    "skin": "orange", "sky": "blue", "foliage": "green", "grass": "green", "teal": "cyan",
+    "purple": "lavender", "violet": "lavender", "pink": "magenta",
+}
+
+
+def tone_zone_weights(ev: float) -> dict[str, float]:
+    """How much each named zone drives the band centred on `ev`: linear fades between the zone centres
+    (3 EV apart) that add up to exactly 1 everywhere, with the darkest zone full below its centre and the
+    brightest full above its own, so equal zone values give a flat curve."""
+    names = list(TONE_ZONES)
+    weights = {}
+    for index, (zone, centre) in enumerate(TONE_ZONES.items()):
+        weight = max(0.0, 1.0 - abs(ev - centre) / TONE_ZONE_SPAN)
+        if (index == 0 and ev <= centre) or (index == len(names) - 1 and ev >= centre):
+            weight = 1.0
+        weights[zone] = weight
+    return weights
+
+
+def tone_band_values(zones: dict[str, float]) -> list[float]:
+    """The nine band values (EV) for the given zone values (missing zones count as 0)."""
+    values = []
+    for ev in TONE_BAND_EV:
+        weights = tone_zone_weights(ev)
+        values.append(sum(weights[zone] * float(zones.get(zone, 0.0)) for zone in TONE_ZONES))
+    return values
+
+
+def tone_curve_drop(values: list[float]) -> float:
+    """The steepest fall of the correction from one band to the next brighter one (EV per EV).
+    The correction is a gain in EV, so a fall of 1 or more means tones swap order."""
+    return max([a - b for a, b in zip(values, values[1:])] + [0.0])
+
+
+def tone_steepness(values: list[float], mask_contrast_ev: float = 0.0) -> float:
+    """Estimated fall of the correction per EV of the PHOTO (not of the mask scale), allowing for the
+    measured extra steepness of darktable's curve and for the mask contrast spreading the photo's tones
+    over more of the scale. 1 or more means tones in that range stop rising or swap order."""
+    return tone_curve_drop(values) * TONE_SLOPE_FACTOR * 2.0 ** mask_contrast_ev
+
+
 WHITE_BALANCE_MODES = {"as_shot": "as shot", "camera_reference": "camera reference"}
 
 RECIPES: dict[str, list[dict[str, object]]] = {
@@ -209,6 +293,14 @@ with `set_control` or `apply_recipe`; use nudges only for small follow-up change
 - ca_strength — chromatic aberration (colored edge fringes) correction strength.
 - highlight_clip — the highlight reconstruction module's clipping threshold. Raw photos only: on a
   JPEG/PNG it is refused.
+- tone_blacks, tone_deep_shadows, tone_shadows, tone_light_shadows, tone_midtones,
+  tone_dark_highlights, tone_highlights, tone_whites, tone_speculars — the nine bands of the tone
+  equalizer (-8, -7, ... 0 EV: darkest to brightest tones); up = brighter. Prefer the
+  `tone_equalizer` tool, which sets neighbouring bands together. tone_mask_exposure /
+  tone_mask_contrast place its brightness map (see "Tone and colour by range"); tone_smoothing,
+  tone_feathering shape the map.
+- color_white_level, color_hue_curve, color_threshold, color_contrast — options of the color
+  equalizer. The per-hue moves are the `color_equalizer` tool.
 
 `amount` is a relative step, 1 (tiny) to 10 (large). Default 3 for a first move; smaller for
 fine-tuning. Step sizes differ per control (sharpen, dehaze and vignette move in very small steps):
@@ -228,6 +320,50 @@ reply says `clamped`). Defaults in brackets.
 - agx_contrast 0.1..10 [3]; agx_slope 0..10 [1]; agx_lift -1..1 [0]; agx_brightness 0..100 [1];
   agx_saturation 0..10 [1]; agx_white 0.1..20 [6.5]; agx_black -20..-0.1 [-10].
 - ca_strength 0..4 [0.5]; highlight_clip 0..2 [1].
+- tone_blacks ... tone_speculars -2..2 EV [0]; tone_mask_exposure -4..4 EV and tone_mask_contrast
+  -2..2 EV [0] (the sliders accept more, but darktable's own fit stays inside these).
+
+## Tone and colour by range
+Three ways to change only part of the tones, and when to use which:
+- `shadows` / `highlights` (shadows and highlights module): quick and gentle, no setup. Use for a
+  first lift or tame.
+- `tone_equalizer(shadows, midtones, highlights)` (EV, -2..2 each): changes tones by brightness
+  wherever they are in the picture and keeps local contrast. Every call sets all three ranges (an
+  omitted one returns to 0). The ranges fade into each other over about 3 EV; `shadows` also covers
+  the very darkest bands and `highlights` the very brightest. For one band use `set_control` with
+  the band name: tone_blacks (-8 EV), tone_deep_shadows (-7), tone_shadows (-6),
+  tone_light_shadows (-5), tone_midtones (-4), tone_dark_highlights (-3), tone_highlights (-2),
+  tone_whites (-1), tone_speculars (0 EV). Lifting one range far above its neighbour squeezes the
+  tones between them: the tool refuses that and warns when close.
+- `add_parametric_mask` (a luminosity mask on another module): when the change must be a different
+  module (colour grading, blur, sharpening) limited to a tonal range, or limited by colour.
+
+The tone equalizer's bands act on a brightness map of the photo, which must cover the scale from
+-8 EV (black) to 0 EV (white) with the middle near -4 EV. If it does not, the bands do nothing where
+the photo has no tones: highlights on a bright photo, shadows on a dark one. `tone_equalizer` fits
+the map first by default (`auto_mask=true`, about 10 s) using darktable's own auto-adjust; the reply
+shows `tone_mask_exposure` and `tone_mask_contrast` as fitted (measured: a bright test image
+-3.0 EV / +1.6 EV, a dark one +3.1 / +1.0, a raw about -1.5 / +0.3). Tell the map is off when both
+read 0 while the photo is clearly dark or bright, or when a band you moved changes nothing on a
+fresh `get_preview`. Fix it by calling `tone_equalizer` again with auto_mask on, or by setting
+tone_mask_exposure (negative for a bright photo, positive for a dark one) and tone_mask_contrast
+(positive when the tones are bunched together) yourself.
+
+Colour by hue: `color_equalizer(hue, saturation, brightness, hue_shift)` changes one of eight hues
+(red, orange, yellow, green, cyan, blue, lavender, magenta; skin = orange, sky = blue, foliage and
+grass = green, teal = cyan, purple = lavender). saturation and brightness are percent changes
+(-100..100 on darktable's scale, 0 = unchanged), hue_shift is degrees (-180..180; positive turns the
+colour towards the next one in that list). The percent is not a percent of the colour's chroma: on
+saturated colours -50 can take most of it away (measured: green -80%, blue -30..-60%), so start with
+about half of what you want. Use it instead of `saturation` / `vibrance` when only one colour should
+change. The next hue on each side moves a good part of the way too (green -50 also dims cyan by about a
+third), hues further away barely at all, greys not at all: look at `get_preview`. For a colour limited
+by place, use a hue-based parametric mask instead.
+
+darktable can ignore a slider change made right after `get_preview` (measured on a JPEG: within about a
+second; on a raw photo it is longer and was not timed). `tone_equalizer` and `color_equalizer` check
+and repeat; with `set_control` on these modules, wait a moment after `get_preview`, and set it again if
+the next preview shows no change.
 
 ## Seeing the result
 - `get_preview` renders the current edit to an image you can actually look at. Use it to close the
