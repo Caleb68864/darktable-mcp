@@ -182,6 +182,12 @@ def _lua_literal(value: Any) -> str:
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError("non-finite floats are not valid Lua literals")
         return repr(value)
+    if isinstance(value, (list, tuple)):
+        return "{" + ", ".join(_lua_literal(item) for item in value) + "}"
+    if isinstance(value, dict):
+        if not all(isinstance(key, str) for key in value):
+            raise ValueError("dictionary keys must be text to become Lua table fields")
+        return "{" + ", ".join(f"[{_lua_literal(key)}]={_lua_literal(item)}" for key, item in value.items()) + "}"
     escaped = []
     text = str(value)
     try:

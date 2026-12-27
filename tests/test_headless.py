@@ -54,9 +54,27 @@ def test_render_no_sidecar_and_uncapped_has_no_dimensions(monkeypatch, tmp_path)
     seen = {}
     monkeypatch.setattr(headless, "find_cli", lambda: "dt-cli")
     monkeypatch.setattr(headless.subprocess, "run", lambda cmd, **kw: (seen.update(cmd=cmd) or subprocess.CompletedProcess(cmd, 0, "", "")))
-    headless.render(raw, out, apply_xmp=False)
+    headless.render(raw, out)
     assert "--width" not in seen["cmd"] and "--height" not in seen["cmd"]
     assert seen["cmd"][2] == str(out)
+
+
+def test_render_without_the_edit_hands_darktable_an_empty_history(monkeypatch, tmp_path):
+    # darktable-cli loads `<photo>.xmp` on its own; apply_xmp=False must override that.
+    raw, out = tmp_path / "x.nef", tmp_path / "out.jpg"
+    raw.touch()
+    (tmp_path / "x.nef.xmp").write_text("<edited/>", encoding="utf-8")
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(cmd=cmd, xmp=Path(cmd[2]).read_text(encoding="utf-8"))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(headless, "find_cli", lambda: "dt-cli")
+    monkeypatch.setattr(headless.subprocess, "run", run)
+    headless.render(raw, out, apply_xmp=False)
+    assert seen["cmd"][3] == str(out)
+    assert 'darktable:history_end="0"' in seen["xmp"] and "<edited/>" not in seen["xmp"]
 
 
 def test_render_overwrite_refusal_and_nonzero_output(monkeypatch, tmp_path):

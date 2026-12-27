@@ -5,6 +5,9 @@ from __future__ import annotations
 import functools
 import inspect
 import os
+import re
+import shutil
+import struct
 import tempfile
 import time
 from pathlib import Path
@@ -12,8 +15,14 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP, Image
 
+from . import compare
 from . import config as config_module
 from . import controls
+from . import framing
+from . import history
+from . import masks
+from . import overlay
+from . import playbooks
 from .bridge import (
     Bridge,
     DarktableError,
@@ -23,7 +32,7 @@ from .bridge import (
     DarktableTimeout,
 )
 
-mcp = FastMCP("darktable")
+mcp = FastMCP("darktable", instructions=playbooks.SERVER_INSTRUCTIONS)
 bridge = Bridge()
 
 _ERROR_CODES = {
@@ -56,7 +65,9 @@ def _guard(call) -> dict[str, Any]:
     # A Lua-level failure comes back as {"error": ...}; surface it as a diagnosable not-ok result.
     if isinstance(result, dict) and "error" in result and "ok" not in result:
         payload = {"ok": False, "error": "darktable_error", "message": result["error"]}
-        for key in ("where", "steps", "failed_at", "created", "skipped", "failed"):
+        if isinstance(result.get("code"), str):  # a more specific machine-readable error (e.g. ambiguous_source)
+            payload["error"] = result["code"]
+        for key in ("where", "steps", "failed_at", "created", "skipped", "failed", "match_count", "candidates"):
             if key in result:
                 payload[key] = result[key]
         return payload
@@ -162,17 +173,30 @@ def list_images(filter: str = "", limit: int = 50) -> dict[str, Any]:
 
 
 @mcp.tool()
-@_text_args("query")
-def open_in_darkroom(query: str) -> dict[str, Any]:
-    """Open the first photo whose filename contains `query` in the darkroom so edits are visible."""
-    if not query.strip():
-        return {"ok": False, "error": "bad_query", "message": "query must not be empty"}
-    return _guard(lambda: bridge.call("open_in_darkroom", query))
+@_text_args("query", "folder")
+def open_in_darkroom(query: str = "", image_id: int | None = None, folder: str = "") -> dict[str, Any]:
+    """Open a photo in the darkroom so edits are visible, and make it the photo edits apply to.
+
+    query: a filename substring. If several library photos match, the first is opened and the
+    result lists `match_count` and `other_candidates` (id, filename, folder, version) with
+    `ambiguous: true` -- check that the right one is open.
+    image_id: the exact photo to open (ids come from `search_images`, `list_images`, `list_collection`
+    or `duplicate_image`); needed to open a virtual copy, since copies share the original's filename.
+    folder: optional folder-path substring to narrow a filename query (e.g. "2024-06-wedding").
+    """
+    if image_id is not None:
+        error = _bad_int(image_id, "image_id", 1, 2**31 - 1)
+        if error:
+            return error
+    elif not query.strip():
+        return {"ok": False, "error": "bad_query", "message": "query must not be empty (or pass image_id)"}
+    return _guard(lambda: bridge.call("open_in_darkroom", query, *_trim_none(image_id, folder or None)))
 
 
 @mcp.tool()
 def get_current_image() -> dict[str, Any]:
-    """Report the photo currently open in the darkroom (the one edits apply to)."""
+    """Report the photo currently open in the darkroom (the one edits apply to): id, filename,
+    folder, rating, raw?, size, edited?, and key EXIF (ISO, aperture, shutter, focal length)."""
     return _guard(lambda: bridge.call("get_current_image"))
 
 
@@ -181,7 +205,9 @@ def get_current_image() -> dict[str, Any]:
 def adjust(control: str, direction: str, amount: int = 3) -> dict[str, Any]:
     """Nudge a control on the current photo and watch it change live.
 
-    control: one of brightness/exposure, warmth/temperature, tint, contrast, saturation, vibrance.
+    control: one of brightness/exposure, warmth/temperature, tint, contrast, saturation, vibrance,
+    shadows, highlights, local_contrast, sharpen, dehaze, vignette, grain, chroma, brilliance and
+    more (the full list is in the error for an unknown name and in `darktable_guide`).
     direction: "up" or "down".
     amount: relative step size 1 (tiny) to 10 (large); default 3.
 
@@ -213,7 +239,8 @@ def apply_look(look: str) -> dict[str, Any]:
     """Apply a one-word semantic look to the current photo by nudging several controls together.
 
     look: one of warmer, cooler, brighter, darker, punchy, vivid, muted, faded, moody, golden,
-    cinematic, soft. Use this for an overall vibe, then fine-tune with `adjust`.
+    cinematic, soft, crisp, grainy, vignetted, film. Use this for an overall vibe, then fine-tune
+    with `adjust`.
     """
     seq = controls.LOOKS.get(look.lower())
     if seq is None:
@@ -338,15 +365,292 @@ def delete_style(name: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-@_text_args("from_query")
-def copy_edit(from_query: str, all_selected: bool = False) -> dict[str, Any]:
+@_text_args("from_query", "from_folder")
+def copy_edit(from_query: str = "", all_selected: bool = False, from_image_id: int | None = None,
+              from_folder: str = "") -> dict[str, Any]:
     """Copy the full edit from one photo onto the current photo (or the whole selection).
 
+    Refused (`has_local_edits`) when the source edit has drawn masks or extra module instances:
+    this copy cannot carry them. Use `copy_modules` for such edits.
+
     from_query: a filename substring of the photo whose edit you want to copy.
+    If more than one library photo matches, nothing is changed and the error lists the
+    `candidates` (id, filename, folder, version); repeat the call with `from_image_id` (exact) or
+    `from_folder` (folder-path substring) to say which one.
     """
-    if not from_query.strip():
-        return {"ok": False, "error": "bad_query", "message": "query must not be empty"}
-    return _guard(lambda: bridge.call("copy_edit", from_query, all_selected))
+    if from_image_id is not None:
+        error = _bad_int(from_image_id, "from_image_id", 1, 2**31 - 1)
+        if error:
+            return error
+    elif not from_query.strip():
+        return {"ok": False, "error": "bad_query", "message": "query must not be empty (or pass from_image_id)"}
+    local = _local_edit_modules(from_query, from_image_id, from_folder)
+    if local:
+        return {"ok": False, "error": "has_local_edits",
+                "message": "the source edit uses drawn masks or extra module instances (" + ", ".join(local)
+                           + "), which this whole-edit copy cannot carry: the masks would be dropped and the "
+                             "masked modules applied to the whole picture",
+                "hint": "Use copy_modules with the module names from get_edit instead; it copies masks and "
+                        "instances correctly.", "modules": local}
+    return _guard(lambda: bridge.call("copy_edit", from_query, all_selected,
+                                      *_trim_none(from_image_id, from_folder or None)))
+
+
+def _local_edit_modules(from_query: str, from_image_id: int | None, from_folder: str) -> list[str]:
+    """Selectors of the source photo's enabled modules that have a drawn mask or are extra instances.
+    `copy_edit` goes through a darktable style, which drops drawn masks and doubles up instances
+    (measured: a masked exposure arrived twice, unmasked). Empty when the source cannot be read, so
+    the plain copy still works without sidecars."""
+    try:
+        info = bridge.call("edit_source", *_trim_none(from_query or None, from_image_id, from_folder or None),
+                           timeout=90)
+        if not isinstance(info, dict) or "error" in info:
+            return []
+        path = Path(str(info.get("sidecar", "")))
+        if not path.is_file():
+            return []
+        described = history.describe_edit(masks.Sidecar.parse(path.read_text(encoding="utf-8")))
+        return [str(m.get("selector") or m.get("module")) for m in described.get("modules", [])
+                if m.get("enabled") and (m.get("drawn_mask") or m.get("instance"))]
+    except Exception:  # noqa: BLE001 - a failed check must not block the copy
+        return []
+
+
+# ---- copying parts of an edit (history.py) ----
+
+def _lua_failure(reply: Any) -> dict[str, Any] | None:
+    """A tool-level failure for a Lua helper's reply that is an error (or not a table), else None."""
+    if not isinstance(reply, dict):
+        return {"ok": False, "error": "darktable_error", "message": "unexpected reply from darktable"}
+    if "error" in reply:
+        return _guard(lambda: reply)
+    return None
+
+
+def _load_sidecar(info: dict[str, Any], who: str) -> masks.Sidecar:
+    """Read and parse the sidecar darktable reported for a photo (`MaskError` when unusable)."""
+    path = Path(str(info.get("sidecar", "")))
+    if not path.is_file():
+        raise masks.MaskError(
+            "no_sidecar", f"no XMP sidecar found for {who} at {path}",
+            hint="Edits are read through sidecars. In darktable preferences > storage, set 'write sidecar file "
+                 "for each image' to 'on import' or 'after edit'.")
+    try:
+        return masks.Sidecar.parse(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise masks.MaskError("bad_sidecar", f"cannot read the sidecar of {who}: {exc}") from exc
+    except masks.MaskError as exc:
+        raise masks.MaskError(exc.code, f"{who}: {exc}", exc.hint) from exc
+
+
+def _photo_geometry(sidecar: masks.Sidecar, info: dict[str, Any]) -> masks.Geometry | None:
+    """Size and orientation of a photo for comparisons; None when they cannot be worked out."""
+    try:
+        exif = masks.read_exif_orientation(Path(str(info.get("path", ""))) / str(info.get("filename", "")))
+        return sidecar.geometry(int(info["width"]), int(info["height"]), exif)
+    except (masks.MaskError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _photo_kind(info: dict[str, Any]) -> tuple[bool, int, int]:
+    return bool(info.get("is_raw")), int(info.get("width") or 0), int(info.get("height") or 0)
+
+
+@mcp.tool()
+def get_edit(image_id: int | None = None) -> dict[str, Any]:
+    """Describe what a photo's edit consists of: the modules in its active history. Read-only.
+
+    Without `image_id` it describes the photo open in the darkroom (its live edit is saved first);
+    with `image_id` (from `search_images`, `list_collection`, ...) any library photo, which needs its
+    XMP sidecar on disk. Use it to see what an edit contains before `copy_modules` copies part of it,
+    or to answer "what did I do to this photo?".
+
+    Returns `history_end` (steps in effect), `history_length` and `undone_steps`, and one row per
+    module instance in stack order: `module` (darktable's internal name), `name` (the friendly name
+    other tools accept, when there is one), `instance` (0 = the base, 1+ = extra instances, each
+    its own row, with its `label`) and `selector` (`exposure` or `exposure:1`, what `copy_modules`
+    takes to copy that instance alone), `enabled`, `drawn_mask` and
+    `parametric_mask` (the module is limited to shapes / to a luminance, hue or chroma range;
+    `null` when unreadable), `automatic` (darktable applied it by itself, e.g. the scene-referred
+    defaults; `preset` names which) and `technical` (pipeline plumbing such as input/output colour
+    profile or raw preparation, which `copy_modules` refuses by default). Retouch rows carry
+    `spots`. A module with `automatic: false` and `technical: false` is the part worth copying.
+    """
+    if image_id is not None:
+        error = _bad_int(image_id, "image_id", 1, 2**31 - 1)
+        if error:
+            return error
+    try:
+        info = (bridge.call("edit_source", None, image_id, timeout=90) if image_id is not None
+                else bridge.call("sidecar_info", timeout=90))
+        failure = _lua_failure(info)
+        if failure:
+            return failure
+        described = history.describe_edit(_load_sidecar(info, str(info.get("filename", "the photo"))))
+        return {"ok": True, "result": {"image": info.get("filename"), "image_id": info.get("id"), **described}}
+    except masks.MaskError as exc:
+        return _mask_error(exc)
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+
+
+@mcp.tool()
+@_text_args("from_query", "from_folder")
+def copy_modules(from_query: str = "", modules: list[str] | None = None, all_selected: bool = False,
+                 include_masks: bool = True, from_image_id: int | None = None, from_folder: str = "",
+                 allow_technical: bool = False) -> dict[str, Any]:
+    """Copy only the named modules of one photo's edit onto the photo open in the darkroom, or
+    onto every photo in the lighttable selection, leaving all other modules of the target alone
+    ("copy the colour grade but not the crop or retouch"). `copy_edit` copies everything instead.
+
+    from_query / from_image_id / from_folder: the photo to copy from, resolved exactly as for
+    `copy_edit` (several matches: nothing is changed and `candidates` are listed).
+    modules: friendly names (`exposure`, `color_balance`, `filmic`, ...) or darktable internal names
+    (`colorbalancergb`, `retouch`, `crop`, ...); `get_edit` lists what the source has.
+    Module instances: a bare name (`exposure`) copies the module's base instance and all its ENABLED
+    extra instances (switched-off extras are left behind). The base instance replaces the target's
+    base instance, as for any module. Each extra instance is ADDED to the target as a new instance:
+    it keeps its number if the target has no instance with that number, else it gets the next free
+    one (`source_instance` in the result says what it was); the target's own extra instances are never
+    overwritten, so copying the same bare name twice adds the instances twice. `name:N`
+    (`exposure:1`) copies exactly that one instance (`exposure:0` = the base only) and REPLACES the
+    target's instance N, creating it when the target has none; use it to refresh instances. The
+    instances are placed in the target's module order next to the module's other instances, with
+    their masks. A target with its own order of modules other than darktable 5.x's built-in one
+    is refused (`unsupported_order`), as is a `name:N` copy onto a target without settings for the
+    base instance of that module (`target_needs_base`), and more than 9 instances (`too_many_instances`).
+    all_selected: false = the photo open in the darkroom; true = every selected photo (except the
+    source). All targets are checked first and nothing is applied if any one is refused; the result
+    has one entry per photo in `results`.
+
+    Each module's latest active settings, including its blend settings, become a new history entry on
+    the target (like darktable's paste in append mode); an entry for a module the target already has
+    supersedes it. Undo works as usual for the darkroom photo.
+
+    Masks: drawn shapes a copied module uses come along. Ids are renumbered when they would collide
+    with ids already on the target (`shape_ids_renumbered`); the target's own shapes are kept.
+    `include_masks=false` copies the module without its drawn mask (a parametric mask stays);
+    `retouch` is refused then, since its spots are its whole point. Shapes are stored in the
+    unprocessed image's coordinates, so they land in the same place on a same-size, same-orientation
+    frame (a burst); if the photos differ in size or orientation a warning says so and nothing is
+    remapped, so check with `get_preview`. Modules that use another module's raster mask are refused.
+
+    Refused without `allow_technical=true`: `rawprepare`, `demosaic`, `colorin`, `colorout`, `gamma`,
+    `finalscale` -- plumbing tied to one file's sensor and profiles. Even with it they are only
+    copied between photos of the same kind (raw or not) and pixel size. Geometry modules (`flip`,
+    `crop`, `ashift`, `lens`, `liquify`, ...) are allowed when you name them; they are tied to the
+    frame, so differing photos produce a warning.
+
+    The source is read from its XMP sidecar (a source open in the darkroom is saved first), the
+    result goes in through darktable's own sidecar import, and the target's sidecar is rewritten.
+    """
+    if from_image_id is not None:
+        error = _bad_int(from_image_id, "from_image_id", 1, 2**31 - 1)
+        if error:
+            return error
+    elif not from_query.strip():
+        return {"ok": False, "error": "bad_query", "message": "query must not be empty (or pass from_image_id)"}
+    if not isinstance(modules, list) or not 1 <= len(modules) <= 40:
+        return {"ok": False, "error": "bad_modules", "message": "modules must be a list of 1 to 40 module names"}
+    operations: list[str] = []
+    for module in modules:
+        name, colon, number = module.partition(":") if isinstance(module, str) else (module, "", "")
+        operation, error = _operation(name)
+        if error:
+            return error
+        if colon:
+            if not number.strip().isdigit() or int(number) > masks.MAX_INSTANCE:
+                return {"ok": False, "error": "bad_instance", "message": f"'{module}': after the colon give an "
+                        f"instance number from 0 to {masks.MAX_INSTANCE} (0 = the base instance), e.g. 'exposure:1'"}
+            operation = f"{operation}:{int(number)}"
+        if operation not in operations:
+            operations.append(operation)
+    for name, value in (("all_selected", all_selected), ("include_masks", include_masks),
+                        ("allow_technical", allow_technical)):
+        if not isinstance(value, bool):
+            return {"ok": False, "error": "bad_flag", "message": f"{name} must be a boolean"}
+    try:
+        info = bridge.call("edit_source", *_trim_none(from_query or None, from_image_id, from_folder or None),
+                           timeout=90)
+        failure = _lua_failure(info)
+        if failure:
+            return failure
+        source_name = str(info.get("filename", "the source photo"))
+        source = _load_sidecar(info, f"source photo {source_name}")
+        history.select_items(source, operations, allow_technical)   # refuse early, before touching a target
+        source_geometry = _photo_geometry(source, info)
+
+        def merge(target: masks.Sidecar, target_info: dict[str, Any], geometry: masks.Geometry | None
+                  ) -> dict[str, Any]:
+            if target_info.get("id") == info.get("id"):
+                raise masks.MaskError("same_photo", "the source and the target are the same photo",
+                                      hint="Open or select a different photo to copy onto.")
+            history.check_technical_fit(operations, allow_technical, _photo_kind(info), _photo_kind(target_info))
+            result = history.copy_modules(
+                source, target, operations, include_masks=include_masks, allow_technical=allow_technical,
+                source_geometry=source_geometry, target_geometry=geometry or _photo_geometry(target, target_info))
+            result["source"] = source_name
+            return result
+
+        if not all_selected:
+            return _sidecar_edit(lambda sidecar, geometry, target_info: merge(sidecar, target_info, geometry),
+                                 with_info=True)
+        return _copy_modules_to_selection(info, merge)
+    except masks.MaskError as exc:
+        return _mask_error(exc)
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+
+
+def _copy_modules_to_selection(source_info: dict[str, Any], merge) -> dict[str, Any]:
+    """Build every selected photo's new edit first, then apply them; report each photo."""
+    reply = bridge.call("selected_edit_targets", timeout=90)
+    failure = _lua_failure(reply)
+    if failure:
+        return failure
+    prepared: list[tuple[dict[str, Any], masks.Sidecar, dict[str, Any]]] = []
+    results: list[dict[str, Any]] = []
+    for target_info in reply.get("images", []):
+        name = str(target_info.get("filename"))
+        if target_info.get("id") == source_info.get("id"):
+            results.append({"image": name, "id": target_info.get("id"), "ok": True, "skipped": "this is the source"})
+            continue
+        try:
+            sidecar = _load_sidecar(target_info, name)
+            prepared.append((target_info, sidecar, merge(sidecar, target_info, _photo_geometry(sidecar, target_info))))
+        except masks.MaskError as exc:
+            payload = _mask_error(exc)
+            payload.update(message=f"{name}: {exc}", image=name, id=target_info.get("id"), results=results,
+                           nothing_applied=True)
+            return payload
+    if not prepared:
+        return {"ok": False, "error": "no_target", "message": "the selection contains only the source photo"}
+    for target_info, sidecar, report in prepared:
+        row: dict[str, Any] = {"image": target_info.get("filename"), "id": target_info.get("id"), **report}
+        fd, tmp = tempfile.mkstemp(suffix=".xmp", prefix="dtmcp_copy_")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(sidecar.to_text())
+            applied = bridge.call("apply_sidecar_to", target_info.get("id"), Path(tmp).as_posix(), timeout=90)
+        except Exception as exc:  # noqa: BLE001 - one failing photo must not hide the others
+            applied = {"error": str(exc)}
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        row["ok"] = not (isinstance(applied, dict) and applied.get("error"))
+        if not row["ok"]:
+            row["error"] = applied["error"]
+        results.append(row)
+    failed = [row for row in results if not row["ok"]]
+    applied = [row for row in results if row["ok"] and "skipped" not in row]
+    summary = {"source": source_info.get("filename"), "applied": len(applied), "failed": len(failed),
+               "results": results}
+    if failed:
+        return {"ok": False, "error": "partial_apply", "message": f"{len(failed)} of {len(results)} photos could "
+                "not be updated; the others were", "result": summary}
+    return {"ok": True, "result": summary}
 
 
 @mcp.tool()
@@ -363,26 +667,53 @@ def create_style_from_current(name: str, description: str = "") -> dict[str, Any
 
 
 @mcp.tool()
-def get_preview(max_size: int = 1024) -> Image:
+def get_preview(max_size: int = 1024, grid: bool = False, region: list[float] | None = None,
+                show_masks: bool = False) -> Image:
     """Render the current darkroom edit to an image so you can SEE the result.
 
     Returns a JPEG of the photo with all current edits applied (long edge capped at `max_size`).
     Call this after making changes to check how the photo looks, then decide what to adjust next.
     Raises with a clear message if darktable is not running or no photo is open.
+
+    Aids for placing masks and retouch spots (`add_mask`, `retouch`), which take positions as
+    fractions of the full photo (x 0 = left, 1 = right; y 0 = top, 1 = bottom):
+    - `grid=true` draws lines every 0.1 with labels (0.1 ... 0.9) along the top edge (x) and the
+      left edge (y). Read a position off the grid instead of guessing it.
+    - `region=[x0, y0, x1, y1]` returns only that part of the photo (fractions of the full photo,
+      each side at least 0.02), enlarged to about `max_size` on its long edge (up to the 4096
+      render limit). Use it to find small defects (dust, blemishes) and to place small shapes.
+      With `grid=true` the labels stay in FULL-photo coordinates (finer lines, e.g. every 0.05,
+      0.02 or 0.01, the smaller the region), so what you read there can be passed straight to
+      `add_mask`/`retouch`.
+    - `show_masks=true` outlines the existing drawn masks and retouch spots, each labelled with
+      its module name; heal/clone spots also get a cross at the source with a line to the spot,
+      and gradients an arrow pointing the way the mask fades out. Use it to verify placement.
+    Bad arguments raise an error that says what to fix.
     """
     if _bad_int(max_size, "max_size", 64, 4096, clamp=True):
         raise ValueError("max_size must be an integer")
     max_size = max(64, min(max_size, 4096))  # keep previews sane and fast
+    if not isinstance(grid, bool) or not isinstance(show_masks, bool):
+        raise ValueError("grid and show_masks must be true or false")
+    box = overlay.validate_region(region) if region is not None else None
+    if box is None and not grid and not show_masks:
+        return Image(data=_render_preview(max_size), format="jpeg")
+    modules = _preview_masks() if show_masks else []
+    return Image(data=_annotated_preview(max_size, grid, box, modules), format="jpeg")
+
+
+def _render_preview(size: int) -> bytes:
+    """Ask darktable for a JPEG of the current edit, `size` px on the long edge."""
     fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="dtmcp_preview_")
     os.close(fd)
     try:
-        result = bridge.call("export_preview", Path(tmp).as_posix(), max_size, timeout=90)
+        result = bridge.call("export_preview", Path(tmp).as_posix(), size, timeout=90)
         if isinstance(result, dict) and result.get("error"):
             raise RuntimeError(f"could not render preview: {result['error']}")
         data = Path(tmp).read_bytes()
         if not data:
             raise RuntimeError("preview render produced no image data")
-        return Image(data=data, format="jpeg")
+        return data
     except DarktableError as exc:
         # get_preview must return an Image; turn bridge errors into a clear raised message.
         hint = getattr(exc, "hint", "")
@@ -392,6 +723,230 @@ def get_preview(max_size: int = 1024) -> Image:
             os.remove(tmp)
         except OSError:
             pass
+
+
+def _preview_masks() -> list[dict[str, Any]]:
+    """The drawn masks and retouch spots of the open photo, as `masks.list_masks` reports them."""
+    reply = _sidecar_edit(masks.list_masks, write=False)
+    if reply.get("ok"):
+        return reply["result"].get("modules", [])
+    if reply.get("error") == "bad_sidecar" and "no darktable edit history" in str(reply.get("message")):
+        return []  # an unedited photo has no masks
+    hint = f" — {reply['hint']}" if reply.get("hint") else ""
+    raise RuntimeError(f"could not read the drawn masks for show_masks: {reply.get('message')}{hint}")
+
+
+def _annotated_preview(max_size: int, grid: bool, box: overlay.Region | None,
+                       modules: list[dict[str, Any]]) -> bytes:
+    import io
+    from PIL import Image as PILImage
+
+    region = box or overlay.FULL
+    size = overlay.render_size_for(region, max_size) if box else max_size
+    picture = PILImage.open(io.BytesIO(_render_preview(size)))
+    picture.load()
+    if box:
+        wanted = overlay.corrected_render_size(region, max_size, *picture.size)
+        if wanted > max(picture.size) * 1.1 and max(picture.size) >= size * 0.95:
+            picture = PILImage.open(io.BytesIO(_render_preview(wanted)))  # aspect needed more pixels
+            picture.load()
+        picture = overlay.crop_region(picture, region, max_size)
+    picture = picture.convert("RGB")
+    if grid:
+        picture = overlay.draw_grid(picture, region)
+    if modules:
+        picture = overlay.draw_masks(picture, modules, region)
+    out = io.BytesIO()
+    picture.save(out, format="JPEG", quality=90)
+    return out.getvalue()
+
+
+# -- before/after comparison and checkpoints ------------------------------
+
+_CHECKPOINTS = compare.CheckpointStore()
+_AGAINST = ("original", "checkpoint")
+MAX_COMPARE_SIZE = 2048
+
+
+def _open_photo() -> dict[str, Any]:
+    """The photo open in the darkroom (id, path, filename, ...); raises RuntimeError if none."""
+    try:
+        reply = bridge.call("get_current_image")
+    except DarktableError as exc:
+        hint = getattr(exc, "hint", "")
+        raise RuntimeError(f"{exc}{(' — ' + hint) if hint else ''}") from exc
+    image = reply.get("image") if isinstance(reply, dict) else None
+    if not isinstance(image, dict) or reply.get("error"):
+        raise RuntimeError("no photo is open in the darkroom; call open_in_darkroom first")
+    return image
+
+
+def _render_headless_image(photo: dict[str, Any], size: int, xmp: Path | None):
+    """Render the photo's file with darktable-cli in its own private config and an in-memory
+    library, so the live session, its library and its sidecar are never touched. `xmp` is the
+    edit to apply; None renders the file with no edit at all (darktable's default rendering)."""
+    from PIL import Image as PILImage
+    from . import headless
+
+    source = Path(str(photo.get("path") or "")) / str(photo.get("filename") or "")
+    # a folder of its own: darktable-cli does not overwrite an existing output file (it writes a
+    # "_01" copy next to it instead), so the output name must be free
+    folder = tempfile.mkdtemp(prefix="dtmcp_before_")
+    tmp = os.path.join(folder, "before.jpg")
+    try:
+        if xmp is None:
+            # darktable-cli applies the sidecar lying next to the photo (the live edit!) unless it
+            # is given an XMP of its own, and an XMP with an empty history gives the plain default
+            xmp = Path(folder) / "blank.xmp"
+            xmp.write_text(compare.BLANK_XMP, encoding="utf-8")
+        # quality 88 is what the live preview export uses (dtmcp.lua _export_preview), so both
+        # halves carry the same JPEG noise and differ only where the edit does
+        headless.render(source, tmp, xmp=xmp, max_size=size, quality=88, timeout=180)
+        picture = PILImage.open(tmp)
+        picture.load()
+        return picture
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"cannot render the before image: {exc}") from exc
+    except headless.RenderError as exc:
+        raise RuntimeError(f"darktable-cli failed to render the before image: {exc} {exc.output}".strip()) from exc
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@mcp.tool()
+def compare_preview(against: str = "original", max_size: int = 1024, layout: str = "side_by_side",
+                    region: list[float] | None = None, checkpoint: str = "") -> Image:
+    """See "before" and "after" in ONE image: the reference on the left, the current edit on the
+    right, each under a label ("BEFORE ..." / "AFTER ..."). Use it to judge whether an edit helped.
+
+    `against` chooses the "before":
+    - "original": the photo with no edits at all, as darktable renders it by default. It is rendered
+      by a separate darktable-cli process, so your live edit, the open photo and the library are
+      not touched. Needs darktable-cli (set DARKTABLE_BIN_DIR if it is not on PATH). Tone and
+      colour match what darktable shows; fine detail can differ slightly from the live render.
+    - "checkpoint": the state saved by `mark_checkpoint` (the one called `checkpoint`, or the most
+      recent when that is empty).
+    `max_size` is the long edge of EACH half (64-2048, default 1024), so the image is about twice
+    as wide (or, for layout="stacked", twice as tall). `layout`: "side_by_side" or "stacked"
+    (before above after; better for wide panoramas). `region=[x0, y0, x1, y1]` (fractions of the
+    photo, each side at least 0.02) zooms both halves into the same area, as in `get_preview`; if
+    the edit crops the photo, the fractions apply to each half's own framing.
+    Rendering the "after" briefly steps out of the darkroom, like `get_preview`. Raises a clear
+    error if darktable is not running, no photo is open or there is nothing to compare against.
+    """
+    import io
+    from PIL import Image as PILImage
+
+    if _bad_int(max_size, "max_size", 64, MAX_COMPARE_SIZE, clamp=True):
+        raise ValueError("max_size must be an integer")
+    max_size = max(64, min(max_size, MAX_COMPARE_SIZE))
+    if against not in _AGAINST:
+        raise ValueError(f"against must be one of: {', '.join(_AGAINST)}")
+    if layout not in compare.LAYOUTS:
+        raise ValueError(f"layout must be one of: {', '.join(compare.LAYOUTS)}")
+    box = overlay.validate_region(region) if region is not None else None
+    try:
+        wanted = compare.clean_name(checkpoint)
+    except compare.CheckpointError as exc:
+        raise ValueError(str(exc)) from exc
+
+    photo = _open_photo()
+    xmp = None
+    before_label = "BEFORE: original (no edits)"
+    if against == "checkpoint":
+        try:
+            entry = _CHECKPOINTS.find(int(photo.get("id") or 0), wanted)
+        except compare.CheckpointError as exc:
+            raise RuntimeError(str(exc)) from exc
+        if not entry.path.is_file():
+            raise RuntimeError(f"checkpoint {entry.name!r} is no longer on disk; mark it again")
+        xmp, before_label = entry.path, f"BEFORE: checkpoint '{entry.name}'"
+
+    region_box = box or overlay.FULL
+    size = overlay.render_size_for(region_box, max_size) if box else max_size
+    after = PILImage.open(io.BytesIO(_render_preview(size)))
+    after.load()
+    if box:
+        better = overlay.corrected_render_size(region_box, max_size, *after.size)
+        if better > max(after.size) * 1.1 and max(after.size) >= size * 0.95:
+            size = better
+            after = PILImage.open(io.BytesIO(_render_preview(size)))  # the aspect needed more pixels
+            after.load()
+    before = _render_headless_image(photo, size, xmp)
+    if box:
+        before, after = (overlay.crop_region(picture, region_box, max_size) for picture in (before, after))
+    image = compare.compose(before, after, before_label, "AFTER: current edit", layout)
+    out = io.BytesIO()
+    # a higher quality and full-resolution colour than get_preview: this is a second JPEG
+    # generation, and chroma smearing around saturated edges would read as a difference
+    image.convert("RGB").save(out, format="JPEG", quality=95, subsampling=0)
+    return Image(data=out.getvalue(), format="jpeg")
+
+
+def _checkpoint_list(image_id: int) -> list[dict[str, Any]]:
+    return [entry.summary() for entry in _CHECKPOINTS.list(image_id)]
+
+
+@mcp.tool()
+def mark_checkpoint(name: str = "") -> dict[str, Any]:
+    """Save the current edit of the open photo so you can try something and come back to it.
+
+    Give it a short `name` ("before masks", "warm"), or leave it empty for "checkpoint N". Marking
+    a name that exists replaces it. The last 10 checkpoints per photo are kept (the oldest is dropped
+    first) until this server stops. Returns the photo's checkpoints, oldest first. Use
+    `restore_checkpoint` to go back and `compare_preview(against="checkpoint")` to see the
+    difference. Like `get_preview`, this briefly steps out of the darkroom to save the edit.
+    Checkpoints are the way back: darktable's own undo is cleared whenever the darkroom is left
+    (every `get_preview`, `add_mask` and similar call), so there is no step-by-step undo.
+    """
+    try:
+        name = compare.clean_name(name)
+    except compare.CheckpointError as exc:
+        return {"ok": False, "error": "bad_name", "message": str(exc)}
+    try:
+        info = bridge.call("sidecar_info", timeout=90)
+        if not isinstance(info, dict) or info.get("error"):
+            message = info.get("error") if isinstance(info, dict) else "unexpected reply from darktable"
+            return {"ok": False, "error": "darktable_error", "message": message}
+        sidecar_path = Path(str(info.get("sidecar", "")))
+        if not sidecar_path.is_file():
+            return {"ok": False, "error": "no_sidecar", "message": f"no XMP sidecar found at {sidecar_path}",
+                    "hint": "Checkpoints are saved through the sidecar. In darktable preferences > storage, set "
+                            "'write sidecar file for each image' to 'on import' or 'after edit'."}
+        image_id = int(info.get("id") or 0)
+        entry = _CHECKPOINTS.save(image_id, name, sidecar_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+    return {"ok": True, "result": {"saved": entry.name, "image": info.get("filename"),
+                                   "checkpoints": _checkpoint_list(image_id)}}
+
+
+@mcp.tool()
+def restore_checkpoint(name: str = "") -> dict[str, Any]:
+    """Put the open photo's edit back to a checkpoint saved with `mark_checkpoint`.
+
+    `name` picks the checkpoint; empty restores the most recent one. The photo's whole edit is
+    replaced by the saved one (one undoable step in darktable) and the checkpoint stays available,
+    so you can restore it again after more experiments. Edits made since are lost, so mark a new
+    checkpoint first if you may want them back. Rating, labels, tags and metadata text are not
+    part of the edit and stay as they are now. Call `get_preview` afterwards to see the result.
+    """
+    try:
+        name = compare.clean_name(name)
+        photo = _open_photo()
+        entry = _CHECKPOINTS.find(int(photo.get("id") or 0), name)
+        if not entry.path.is_file():
+            return {"ok": False, "error": "checkpoint_missing",
+                    "message": f"checkpoint {entry.name!r} is no longer on disk; it cannot be restored"}
+        applied = bridge.call("restore_edit", entry.path.as_posix(), timeout=90)
+        if isinstance(applied, dict) and applied.get("error"):
+            return {"ok": False, "error": "darktable_error", "message": applied["error"]}
+    except compare.CheckpointError as exc:
+        return {"ok": False, "error": "bad_checkpoint", "message": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+    return {"ok": True, "result": {"restored": entry.name, "image": photo.get("filename"),
+                                   "checkpoints": _checkpoint_list(int(photo.get("id") or 0))}}
 
 
 @mcp.tool()
@@ -471,7 +1026,8 @@ def set_metadata(field: str, value: str) -> dict[str, Any]:
 
 @mcp.tool()
 def get_metadata() -> dict[str, Any]:
-    """Get the current photo's metadata (title/creator/...), key EXIF, and GPS location."""
+    """Get the current photo's metadata (title/creator/...), EXIF (camera, lens, ISO, aperture,
+    shutter, focal length, capture time), state (id, folder, raw?, size, edited?) and GPS location."""
     return _guard(lambda: bridge.call("get_metadata"))
 
 
@@ -490,7 +1046,11 @@ def set_location(latitude: float, longitude: float, elevation: float | None = No
 
 @mcp.tool()
 def list_collection(limit: int = 100) -> dict[str, Any]:
-    """List the photos in darktable's current collection (the active lighttable filter)."""
+    """List the photos in darktable's current collection (the active lighttable filter), with ids.
+
+    Change the collection with `set_collection`; use this to confirm what a batch tool with
+    `all_selected=true` will see.
+    """
     error = _bad_int(limit, "limit", 1, 1000, clamp=True)
     if error:
         return error
@@ -505,9 +1065,16 @@ def get_selection() -> dict[str, Any]:
 
 
 @mcp.tool()
-def duplicate_image() -> dict[str, Any]:
-    """Create a virtual copy (duplicate) of the current photo with its own independent edits."""
-    return _guard(lambda: bridge.call("duplicate_image"))
+def duplicate_image(with_edit: bool = False) -> dict[str, Any]:
+    """Create a virtual copy of the current photo; returns the copy's `new_id`.
+
+    with_edit=false (default): the copy starts unedited. with_edit=true: the copy keeps the
+    current edit, so you can try a variation (an A/B variant) without losing the original.
+    Open the copy with `open_in_darkroom(image_id=new_id)`; copies share the original's filename.
+    """
+    if not isinstance(with_edit, bool):
+        return {"ok": False, "error": "bad_with_edit", "message": "with_edit must be true or false"}
+    return _guard(lambda: bridge.call("duplicate_image", *_trim_none(with_edit or None)))
 
 
 @mcp.tool()
@@ -518,6 +1085,267 @@ def import_images(path: str) -> dict[str, Any]:
     if error:
         return error
     return _guard(lambda: bridge.call("import_images", path))
+
+
+# -- finding photos: search, collections, film rolls, groups ---------------
+
+def _trim_none(*values: Any) -> tuple[Any, ...]:
+    """Drop trailing None values so optional bridge arguments are only sent when used."""
+    items = list(values)
+    while items and items[-1] is None:
+        items.pop()
+    return tuple(items)
+
+
+def _bad_number(value: Any, name: str, low: float, high: float) -> dict[str, Any] | None:
+    """Return an error payload unless `value` is a finite real number (not bool) within low..high."""
+    import math
+
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            or not low <= value <= high):
+        return {"ok": False, "error": f"bad_{name}", "message": f"{name} must be a number from {low:g} to {high:g}"}
+    return None
+
+
+def _bad_flag(value: Any, name: str) -> dict[str, Any] | None:
+    if value is not None and not isinstance(value, bool):
+        return {"ok": False, "error": f"bad_{name}", "message": f"{name} must be true or false"}
+    return None
+
+
+def _bad_day(value: Any, name: str) -> dict[str, Any] | None:
+    """A date criterion: empty (unset) or a real calendar date written YYYY-MM-DD."""
+    from datetime import date
+
+    error = _bad_text(value, name, 10)
+    if error or not value:
+        return error
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise ValueError(value)
+        date.fromisoformat(value)
+    except ValueError:
+        return {"ok": False, "error": f"bad_{name}", "message": f"{name} must be a real date written YYYY-MM-DD"}
+    return None
+
+
+def _bad_range(low: Any, high: Any, low_name: str, high_name: str) -> dict[str, Any] | None:
+    if low is not None and high is not None and low > high:
+        return {"ok": False, "error": "bad_range", "message": f"{low_name} must not be greater than {high_name}"}
+    return None
+
+
+_TAG_MATCHES = ("exact", "prefix")
+
+
+@mcp.tool()
+def search_images(
+    filename: str = "", folder: str = "", min_rating: int | None = None, max_rating: int | None = None,
+    rejected: bool | None = None, color: str = "", tag: str = "", tag_match: str = "exact",
+    camera: str = "", lens: str = "", iso_min: int | None = None, iso_max: int | None = None,
+    focal_min: float | None = None, focal_max: float | None = None, date_from: str = "",
+    date_to: str = "", edited: bool | None = None, limit: int = 50, include_tags: bool = True,
+) -> dict[str, Any]:
+    """Find library photos by what they are: rating, labels, tags, camera, lens, ISO, date, edit state.
+
+    Use this to answer "which photos are ...?" before acting on them. Every argument is optional and
+    they combine with AND; text matches ignore case. Each result has id, filename, folder, version
+    (0 = the original, 1+ = virtual copies), rating, labels, is_altered (has an edit), tags and EXIF
+    (maker, model, lens, iso, aperture, shutter, focal_length, ISO capture datetime). Photos
+    missing the data a criterion needs (e.g. no capture date) do not match it.
+
+    filename / folder: substrings of the file name / folder path.
+    min_rating / max_rating: star range 0-5 (rejected photos are left out unless `rejected=true`).
+    rejected: true = only rejected photos, false = leave them out.
+    color: red, yellow, green, blue or purple.
+    tag: a tag name; tag_match "exact" (default) or "prefix" (also matches tags starting with the
+    text, e.g. tag "places|" with "prefix" finds everything under the places hierarchy).
+    camera / lens: substrings of "maker model" / the lens name.
+    iso_min / iso_max, focal_min / focal_max: inclusive ranges (focal length in mm).
+    date_from / date_to: capture dates, YYYY-MM-DD, inclusive.
+    edited: true = only photos that have been edited, false = only untouched ones.
+    limit: 1-500 (default 50). The result says `truncated: true` when more photos match; narrow the
+    criteria or raise the limit. include_tags=false skips the tag lookup for returned photos.
+
+    To act on what you found, open one with `open_in_darkroom(image_id=...)`, or make the lighttable
+    show a set with `set_collection` and use `all_selected=true` tools.
+    """
+    for value, name, longest in ((filename, "filename", 255), (folder, "folder", 1024), (color, "color", 20),
+                                 (tag, "tag", 255), (camera, "camera", 255), (lens, "lens", 255),
+                                 (tag_match, "tag_match", 20)):
+        error = _bad_text(value, name, longest)
+        if error:
+            return error
+    for value, name, low, high in ((min_rating, "min_rating", 0, 5), (max_rating, "max_rating", 0, 5),
+                                   (iso_min, "iso_min", 0, 10_000_000), (iso_max, "iso_max", 0, 10_000_000)):
+        if value is not None and _bad_int(value, name, low, high):
+            return {"ok": False, "error": f"bad_{name}", "message": f"{name} must be an integer from {low} to {high}"}
+    for value, name in ((focal_min, "focal_min"), (focal_max, "focal_max")):
+        if value is not None:
+            error = _bad_number(value, name, 0, 100_000)
+            if error:
+                return error
+    error = (_bad_flag(rejected, "rejected") or _bad_flag(edited, "edited") or _bad_flag(include_tags, "include_tags")
+             or _bad_int(limit, "limit", 1, 500, clamp=True) or _bad_day(date_from, "date_from")
+             or _bad_day(date_to, "date_to") or _bad_range(min_rating, max_rating, "min_rating", "max_rating")
+             or _bad_range(iso_min, iso_max, "iso_min", "iso_max")
+             or _bad_range(focal_min, focal_max, "focal_min", "focal_max")
+             or _bad_range(date_from or None, date_to or None, "date_from", "date_to"))
+    if error:
+        return error
+    if color and color.lower() not in controls.COLOR_LABELS:
+        return {"ok": False, "error": "bad_color", "message": f"color must be one of {sorted(controls.COLOR_LABELS)}"}
+    if tag_match not in _TAG_MATCHES:
+        return {"ok": False, "error": "bad_tag_match", "message": f"tag_match must be one of {list(_TAG_MATCHES)}"}
+    if rejected is True and (min_rating is not None or max_rating is not None):
+        return {"ok": False, "error": "conflicting_criteria",
+                "message": "rejected=true cannot be combined with min_rating/max_rating (rejected photos have no stars)"}
+    limit = max(1, min(limit, 500))
+
+    candidates = {
+        "filename": filename, "folder": folder, "min_rating": min_rating, "max_rating": max_rating,
+        "rejected": rejected, "color": color.lower(), "tag": tag, "tag_match": tag_match if tag else "",
+        "camera": camera, "lens": lens, "iso_min": iso_min, "iso_max": iso_max, "focal_min": focal_min,
+        "focal_max": focal_max, "date_from": date_from, "date_to": date_to, "edited": edited,
+    }
+    criteria = {key: value for key, value in candidates.items() if value is not None and value != ""}
+    response = _guard(lambda: bridge.call("search_images", criteria, limit, include_tags))
+    if response.get("ok") and isinstance(response.get("result"), dict):
+        response["result"]["criteria"] = criteria
+    return response
+
+
+# What `set_collection` accepts, checked live against darktable 5.6 (see tests/test_library.py).
+_COLLECTION_FIELDS = ("folder", "film_roll", "tag", "rating", "color_label", "camera", "lens", "iso",
+                      "date", "filename")
+_COLLECTION_MODES = ("and", "or", "except")
+_COMPARE = r"(?:>=|<=)?"
+_COLLECTION_VALUE_PATTERNS = {
+    "rating": re.compile(rf"{_COMPARE}-?[0-5]|\[-?[0-5];[0-5]\]"),
+    "iso": re.compile(rf"{_COMPARE}\d{{1,8}}|\[\d{{1,8}};\d{{1,8}}\]"),
+    "date": re.compile(rf"{_COMPARE}\d{{4}}-\d{{2}}-\d{{2}}|\[\d{{4}}-\d{{2}}-\d{{2}};\d{{4}}-\d{{2}}-\d{{2}}\]"),
+}
+
+
+def _collection_rule(rule: Any, index: int) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
+    """Validate one rule and translate its value to darktable's syntax."""
+    def bad(message: str) -> tuple[None, dict[str, Any]]:
+        return None, {"ok": False, "error": "bad_rules", "message": f"rule {index + 1}: {message}"}
+
+    if not isinstance(rule, dict) or set(rule) - {"field", "value", "mode"}:
+        return bad('each rule must be an object with "field", "value" and optional "mode"')
+    field, value, mode = rule.get("field"), rule.get("value"), rule.get("mode", "and")
+    if field not in _COLLECTION_FIELDS:
+        return bad(f"field must be one of {list(_COLLECTION_FIELDS)}")
+    if mode not in _COLLECTION_MODES:
+        return bad(f"mode must be one of {list(_COLLECTION_MODES)}")
+    if not isinstance(value, str) or not value.strip() or len(value) > 255:
+        return bad("value must be text of 1 to 255 characters")
+    value = value.strip()
+    pattern = _COLLECTION_VALUE_PATTERNS.get(field)
+    if pattern and not pattern.fullmatch(value):
+        examples = {"rating": '"3", ">=3", "-1" (rejected), "[2;4]"', "iso": '"400", ">=1600", "[100;800]"',
+                    "date": '"2024-06-01", ">=2024-06-01", "[2024-06-01;2024-06-30]"'}[field]
+        return bad(f"{field} value must look like {examples}")
+    if field == "color_label" and value.lower() not in controls.COLOR_LABELS:
+        return bad(f"color_label value must be one of {sorted(controls.COLOR_LABELS)}")
+    if field == "date":
+        from datetime import date
+
+        try:
+            for day in re.findall(r"\d{4}-\d{2}-\d{2}", value):
+                date.fromisoformat(day)
+        except ValueError:
+            return bad("date value contains a day that does not exist")
+        value = value.replace("-", ":")  # darktable writes dates as YYYY:MM:DD
+    elif field == "color_label":
+        value = value.lower()
+    elif field in ("camera", "lens") and "%" not in value:
+        value = f"%{value}%"  # darktable matches these as a whole; wildcards make it a substring
+    return {"field": field, "value": value, "mode": mode}, None
+
+
+@mcp.tool()
+def set_collection(rules: list[dict[str, str]] | None = None, reset: bool = False) -> dict[str, Any]:
+    """Make the lighttable show a filtered set of photos, using darktable's own collection rules.
+
+    Use this to pick the photos a batch tool should act on: set the collection, check it with
+    `list_collection`, then use `all_selected=true` tools on a selection. Pass `reset=true` (no
+    rules) to go back to all images. Use `search_images` instead when you only need to look.
+
+    rules: a list of {"field", "value", "mode"}; each rule is combined with the ones before it by
+    mode "and" (default; both must hold), "or" (either), or "except" (leave these out).
+    Fields and values:
+    - folder: a folder path; end it with "*" to include sub-folders. film_roll: the same, exact.
+    - tag: a tag name; "places|%" = everything below the "places" tag.
+    - rating: "3", ">=3", "[2;4]" or "-1" (rejected). Note "<=2" also includes rejected photos.
+    - color_label: red/yellow/green/blue/purple.
+    - camera / lens: text matched anywhere in the name.
+    - iso: "400", ">=1600", "[100;800]".
+    - date (capture day): "2024-06-01", ">=2024-06-01", "[2024-06-01;2024-06-30]".
+    - filename: text matched anywhere in the file name.
+    Example: [{"field": "folder", "value": "/photos/2024-06*"}, {"field": "rating", "value": ">=3"},
+    {"field": "color_label", "value": "red", "mode": "except"}]. At most 10 rules.
+
+    darktable applies these itself, so edge cases follow its rules (e.g. photos with no ISO count
+    as ISO 0). Returns the number of photos now in the collection and the rules darktable reports.
+    """
+    if not isinstance(reset, bool):
+        return {"ok": False, "error": "bad_reset", "message": "reset must be true or false"}
+    if reset:
+        if rules:
+            return {"ok": False, "error": "bad_rules", "message": "pass either rules or reset=true, not both"}
+        return _guard(lambda: bridge.call("set_collection", None, True))
+    if not isinstance(rules, list) or not 1 <= len(rules) <= 10:
+        return {"ok": False, "error": "bad_rules", "message": "rules must be a list of 1 to 10 rules (or use reset=true)"}
+    checked = []
+    for index, rule in enumerate(rules):
+        converted, error = _collection_rule(rule, index)
+        if error:
+            return error
+        checked.append(converted)
+    return _guard(lambda: bridge.call("set_collection", checked))
+
+
+@mcp.tool()
+def list_folders() -> dict[str, Any]:
+    """List the film rolls (folders photos were imported from) with their photo counts.
+
+    Use this to learn what folders exist; pass a path to `set_collection` (field "folder") or a
+    fragment of it to `search_images(folder=...)`.
+    """
+    return _guard(lambda: bridge.call("list_folders"))
+
+
+_GROUP_ACTIONS = ("get", "group", "ungroup", "set_leader")
+
+
+@mcp.tool()
+def group_images(action: str, image_ids: list[int] | None = None, all_selected: bool = False) -> dict[str, Any]:
+    """Group photos (e.g. a burst or bracket set) so darktable collapses them behind one leader.
+
+    action:
+    - "group": put every photo after the first into the first photo's group (needs 2 or more).
+    - "ungroup": take each photo out of its group.
+    - "set_leader": make the first photo the leader (the one shown when the group is collapsed).
+    - "get": report the first photo's group (leader and members); changes nothing.
+    Which photos: `image_ids` (ids from `search_images`/`list_collection`, in order), else the
+    lighttable selection with all_selected=true, else the current darkroom photo.
+    Virtual copies (see `duplicate_image`) already belong to their original's group, so a group
+    can be large: the result gives `member_count` and the first 50 members.
+    Grouping only changes what the lighttable shows when its grouping switch (the "G" button) is on.
+    """
+    if action not in _GROUP_ACTIONS:
+        return {"ok": False, "error": "bad_action", "message": f"action must be one of {list(_GROUP_ACTIONS)}"}
+    if image_ids is not None:
+        if (not isinstance(image_ids, list) or not 1 <= len(image_ids) <= 500
+                or any(_bad_int(i, "image_ids", 1, 2**31 - 1) for i in image_ids)):
+            return {"ok": False, "error": "bad_image_ids",
+                    "message": "image_ids must be a list of 1 to 500 integer photo ids"}
+        image_ids = list(dict.fromkeys(image_ids))  # a photo listed twice is still one photo
+    if not isinstance(all_selected, bool):
+        return {"ok": False, "error": "bad_all_selected", "message": "all_selected must be true or false"}
+    return _guard(lambda: bridge.call("group_images", action, image_ids, all_selected))
 
 
 @mcp.tool()
@@ -614,12 +1442,22 @@ def restart_darktable(confirm: bool = False) -> dict[str, Any]:
 
 @mcp.tool()
 @_text_args("control")
-def set_control(control: str, value: float) -> dict[str, Any]:
-    """Set an exact slider value in real units, then return its readback."""
+def set_control(control: str, value: float, instance: int = 0) -> dict[str, Any]:
+    """Set an exact slider value in real units and return the value darktable applied.
+
+    Same control names as `adjust` (see `darktable_guide` for each control's range and default).
+    A value past the slider's limit is clamped; the reply says `clamped`. Turns the control's
+    module on if it was off. Raw-only controls (highlight_clip) refuse JPEG/PNG photos.
+    `instance` addresses an extra instance of the control's module made with `add_module_instance`
+    (0, the default, is the module itself): set_control("exposure", -0.7, instance=1).
+    """
     name = control.lower()
     if name not in controls.CONTROLS:
         return {"ok": False, "error": "unknown_control",
                 "message": f"'{control}' is not a known control. Valid: {sorted(controls.CONTROLS)}"}
+    error = _bad_instance(instance)
+    if error:
+        return error
     try:
         if isinstance(value, bool):
             raise ValueError("bool is not a number")
@@ -629,16 +1467,42 @@ def set_control(control: str, value: float) -> dict[str, Any]:
     if not controls.math.isfinite(number):
         return {"ok": False, "error": "bad_value", "message": "value must be a finite number"}
 
+    position = 0
+    operation = controls.CONTROLS[name].split("/")[1]
+    if instance or operation in _extra_instances:
+        # With extra instances darktable's own default target is whichever instance was used last,
+        # so even instance 0 is addressed by position. darktable numbers a module's instances by
+        # their place in the pipeline, which only the sidecar knows; this also checks the instance exists.
+        found = _sidecar_edit(lambda sidecar, _geometry: {
+            "position": masks.action_position(sidecar, operation, instance)}, write=False)
+        if not found.get("ok"):
+            return found
+        position = found["result"]["position"]
+
     def run() -> dict[str, Any]:
-        result = bridge.call("set_control", name, number)
-        if isinstance(result, dict) and isinstance(result.get("readback"), (int, float)):
-            bounds = controls.CONTROL_RANGES.get(name)
-            if bounds:
-                low, high = bounds
-                result["value"] = low + result["readback"] * (high - low)
+        result = bridge.call("set_control", name, number, *([position] if position else []))
+        if isinstance(result, dict) and position:
+            result["instance"] = instance
+        if isinstance(result, dict):
+            # darktable's own answer to "set" is the value it applied (real units, clamped to the
+            # slider's limits); the readback is only a 0..1 slider position plus flag bits (+2, +4).
+            applied = result.pop("applied", None)
+            readback = result.get("readback")
+            isnumber = isinstance(applied, (int, float)) and not isinstance(applied, bool)
+            if isnumber and controls.math.isfinite(applied):
+                result["value"] = round(applied, 5)  # darktable stores float32: 0.3 comes back as 0.29999995
                 result["units"] = "EV" if name in {"brightness", "exposure"} else "real"
-            else:
-                result["normalized"] = result.pop("readback")
+                result["clamped"] = abs(applied - number) > 0.01 * max(1.0, abs(number))
+                if isinstance(readback, (int, float)):
+                    result["normalized"] = result.pop("readback") % 2.0
+            elif isinstance(readback, (int, float)):
+                bounds = controls.CONTROL_RANGES.get(name)
+                if bounds:
+                    low, high = bounds
+                    result["value"] = low + (readback % 2.0) * (high - low)
+                    result["units"] = "EV" if name in {"brightness", "exposure"} else "real"
+                else:
+                    result["normalized"] = result.pop("readback")
         return result
     return _guard(run)
 
@@ -665,6 +1529,336 @@ def set_white_balance(mode: str) -> dict[str, Any]:
         return {"ok": False, "error": "unknown_white_balance",
                 "message": f"mode must be one of {sorted(controls.WHITE_BALANCE_MODES)}"}
     return _guard(lambda: bridge.call("set_white_balance", name))
+
+
+@mcp.tool()
+def crop(left: float, top: float, right: float, bottom: float, aspect: str | None = None) -> dict[str, Any]:
+    """Crop the photo open in the darkroom. Fractions of the WHOLE (uncropped) photo as displayed:
+    left/top = 0 is the top-left corner, right/bottom = 1 the bottom-right; left < right and
+    top < bottom. `crop(0, 0, 1, 1)` removes the crop. The numbers always refer to the full frame,
+    so calling crop again replaces the previous crop rather than cropping the crop.
+
+    aspect (optional): "3:2", "4:5", "1:1", "16:9" (width:height as displayed; "2:3" is portrait)
+    or "original". The result is the largest box of that aspect ratio, centred inside the given
+    box (use crop(0, 0, 1, 1, "1:1") for a centred square of the whole photo). The reply reports
+    the final box, size in pixels and aspect. Existing masks stay on the same picture content.
+    Call `get_preview` afterwards to check the framing; `reset_current` also removes the crop.
+    """
+    if aspect is not None and not isinstance(aspect, str):
+        return {"ok": False, "error": "bad_aspect", "message": "aspect must be text such as '3:2'"}
+    return _sidecar_edit(lambda sidecar, geometry: framing.set_crop(
+        sidecar, geometry, left, top, right, bottom, aspect))
+
+
+@mcp.tool()
+def straighten(degrees: float, crop_to_fit: bool = True) -> dict[str, Any]:
+    """Rotate the photo open in the darkroom by a small angle to level a tilted horizon.
+
+    degrees: -10 to 10. Positive turns the picture counter-clockwise on screen (the right side
+    rises, the left side drops): use it when the horizon runs downhill to the right. Negative turns
+    it clockwise. 0 removes the rotation. Judge the tilt on a `get_preview` first, then confirm.
+    crop_to_fit (default true): crops away the empty corners the rotation would otherwise leave,
+    keeping the photo's aspect ratio (the picture gets slightly tighter). false keeps the whole
+    rotated frame with empty (black) corners.
+    Rotation is done by darktable's "rotate and perspective" module; a photo that already has
+    perspective correction is refused. Mask positions follow the rotation exactly: `add_mask` and
+    `retouch` take positions on the straightened picture (as `get_preview` shows it), and shapes
+    placed before the straighten are reported by `list_masks` where they are now drawn. Only a
+    custom module order, which the tool then reports in `warnings`, makes positions approximate.
+    """
+    if not isinstance(crop_to_fit, bool):
+        return {"ok": False, "error": "bad_flag", "message": "crop_to_fit must be a boolean"}
+    return _sidecar_edit(lambda sidecar, geometry: framing.set_straighten(
+        sidecar, geometry, degrees, crop_to_fit))
+
+
+_TONE_MASK_RANGES = {"exposure": (-4.0, 4.0), "contrast": (-2.0, 2.0)}  # the sliders' soft ranges, EV
+
+
+def _tone_mask_ev(position: Any, kind: str) -> float | None:
+    """A mask slider's value in EV from its 0..1 slider position; None at or past the ends of the
+    slider's range (the range stretches there, so the position no longer maps to a value)."""
+    low, high = _TONE_MASK_RANGES[kind]
+    if isinstance(position, bool) or not isinstance(position, (int, float)) or not 0.0 < position < 1.0:
+        return None
+    return round(low + position * (high - low), 3)
+
+
+def _failed(reply: Any) -> bool:
+    return not isinstance(reply, dict) or "error" in reply
+
+
+def _history_params(operation: str) -> tuple[bool, bytes | None]:
+    """The parameters of a module as the open photo's history holds them (read from the XMP sidecar after
+    darktable flushes the history): (readable, params), with params None when the module is not in the
+    edit or is off. `readable` is False when there is no sidecar to read."""
+    try:
+        info = bridge.call("sidecar_info", timeout=90)
+        path = Path(str(info.get("sidecar", ""))) if isinstance(info, dict) else None
+        if path is None or not path.is_file():
+            return False, None
+        item = masks.Sidecar.parse(path.read_text(encoding="utf-8")).latest(operation)
+    except Exception:  # noqa: BLE001 - verification is best effort; the caller falls back to a blind second pass
+        return False, None
+    return True, (item.params if item is not None and item.enabled else None)
+
+
+def _set_verified(func: str, args: tuple, operation: str, matches) -> Any:
+    """Run a bridge call that sets sliders and make sure darktable kept it. Measured: darktable sometimes
+    swallows a slider set (it reports the value, but no history entry is written), mostly shortly after the
+    darkroom was re-entered (every `get_preview` and sidecar read does that), so the history is read back and
+    the call repeated until `matches(params)` holds. Without a readable sidecar it just runs the call twice.
+    The waits are here, not in Lua: a sleeping Lua call stalls darktable's redraws."""
+    reply: Any = None
+    for attempt in range(_SET_ATTEMPTS):
+        if attempt:
+            time.sleep(_SET_SETTLE_SECONDS)
+        reply = bridge.call(func, *args, timeout=60)
+        if _failed(reply):
+            return reply
+        time.sleep(_SET_SETTLE_SECONDS)
+        readable, params = _history_params(operation)
+        if not readable:
+            return bridge.call(func, *args, timeout=60)
+        if params is not None and matches(params):
+            return reply
+    return {"error": "darktable did not keep the setting after several tries (it can ignore a change made "
+                     "while it is busy); wait a few seconds and call again",
+            "code": "not_applied"}
+
+
+_SET_SETTLE_SECONDS = 1.6
+_SET_ATTEMPTS = 3
+
+
+def _tone_bands_match(values: list[float]):
+    def matches(params: bytes) -> bool:
+        if len(params) < 72:
+            return False
+        stored = struct.unpack("<15f3i", params[:72])[:9]   # the nine bands, -8 EV first, in EV
+        return all(abs(a - b) < 0.01 for a, b in zip(stored, values))
+    return matches
+
+
+def _color_params_match(hue: str, saturation: float | None, brightness: float | None, hue_shift: float | None):
+    index = list(controls.COLOR_HUES).index(hue)
+
+    def matches(params: bytes) -> bool:
+        if len(params) < 128:
+            return False
+        stored = struct.unpack("<6fi24ff", params[:128])   # 8 saturations, 8 hue shifts (degrees), 8 brightnesses
+        return ((saturation is None or abs(stored[7 + index] - saturation) < 0.005)
+                and (hue_shift is None or abs(stored[15 + index] - hue_shift) < 0.05)
+                and (brightness is None or abs(stored[23 + index] - brightness) < 0.005))
+    return matches
+_TONE_FIT_ATTEMPTS = 4
+
+
+def _tone_mask(fit: bool) -> dict[str, Any]:
+    """The tone equalizer's mask sliders (as 0..1 positions), after running darktable's auto-adjust wands
+    for mask exposure and then mask contrast when `fit`. A wand does nothing while the mask is still
+    being computed, so each one is pressed again until its slider moves (it may not move if the mask
+    was already centred; that is reported as not moved)."""
+    if not fit:
+        state = bridge.call("tone_mask_state")
+        return state if isinstance(state, dict) else {"error": "unexpected reply from darktable"}
+    steps = ("enable", "collapse", "expand", "page")
+    result: dict[str, Any] = {}
+    for attempt in range(2):
+        # Measured: the first fit after a photo is opened can fail outright (the wands never act, most often
+        # on raw); preparing again then works. A fit whose exposure wand moved its slider is not repeated.
+        for step in steps if attempt == 0 else steps[1:]:  # one call each: darktable's window needs a turn between
+            prepared = bridge.call("tone_mask_prepare", step)
+            if _failed(prepared):
+                return prepared if isinstance(prepared, dict) else {"error": "unexpected reply from darktable"}
+            time.sleep(0.5)
+        result = _press_tone_wands()
+        if _failed(result) or result["exposure_moved"]:
+            break
+    return result
+
+
+def _press_tone_wands() -> dict[str, Any]:
+    time.sleep(2.0)  # let the mask preview and the graph draw
+    state = bridge.call("tone_mask_state")
+    if _failed(state):
+        return state if isinstance(state, dict) else {"error": "unexpected reply from darktable"}
+    moved = {}
+    for kind in ("exposure", "contrast"):
+        moved[kind] = False
+        for _ in range(_TONE_FIT_ATTEMPTS):
+            before = state[f"{kind}_position"]
+            pressed = bridge.call("tone_mask_press", kind)
+            if _failed(pressed):
+                return pressed if isinstance(pressed, dict) else {"error": "unexpected reply from darktable"}
+            time.sleep(2.2)
+            state = bridge.call("tone_mask_state")
+            if _failed(state):
+                return state if isinstance(state, dict) else {"error": "unexpected reply from darktable"}
+            if abs(state[f"{kind}_position"] - before) > 1e-4:
+                moved[kind] = True
+                break
+    return {**state, "exposure_moved": moved["exposure"], "contrast_moved": moved["contrast"]}
+
+
+@mcp.tool()
+def tone_equalizer(shadows: float = 0.0, midtones: float = 0.0, highlights: float = 0.0,
+                   auto_mask: bool = True) -> dict[str, Any]:
+    """Lighten or darken the dark, middle or bright tones of the photo, with darktable's tone equalizer.
+
+    Each argument is a change in EV (stops), -2 to +2, for one range of the photo's tones: positive
+    brightens that range, negative darkens it. The three ranges fade into each other smoothly, so
+    "lift the shadows 1 EV, pull the highlights 0.7 EV" is `tone_equalizer(shadows=1, highlights=-0.7)`.
+    The tones are changed wherever they sit in the picture, with no mask, and local contrast is kept
+    better than with `shadows` / `highlights` (the shadows_highlights module); it cannot pick a place or
+    a colour (use `add_parametric_mask` / `add_mask` for that).
+
+    Every call sets ALL ranges: one you leave out goes back to 0, so give the whole change each time;
+    `tone_equalizer()` alone flattens the curve. `shadows` also moves the very darkest tones (the
+    `tone_blacks` and `tone_deep_shadows` bands) and `highlights` the very brightest (`tone_whites`,
+    `tone_speculars`). For finer work set the nine darktable bands with `set_control`:
+    `tone_blacks` (-8 EV), `tone_deep_shadows` (-7), `tone_shadows` (-6), `tone_light_shadows` (-5),
+    `tone_midtones` (-4), `tone_dark_highlights` (-3), `tone_highlights` (-2), `tone_whites` (-1),
+    `tone_speculars` (0 EV); each is -2..2 EV.
+
+    auto_mask (default true): the bands act on a blurred brightness map of the photo, and only do their
+    job when that map is spread over the -8..0 EV scale with the photo's middle near -4 EV. This runs
+    darktable's own auto-adjust for the map's exposure and contrast first (10 to 35 seconds): without
+    it a bright photo's highlights, or a dark photo's shadows, sit outside the bands and the sliders
+    seem to do nothing. Pass false to skip the fit on later calls for the same photo (the map stays
+    where it was fitted) or to keep a map you set with `tone_mask_exposure` / `tone_mask_contrast`. The
+    reply gives the map's `exposure_ev` / `contrast_ev` and whether the fit moved them.
+
+    Lifting one range much more than its neighbour squeezes the tones between them together (they
+    stop rising, or swap order). The tool estimates this and refuses such a request, and warns when
+    it is close, so lift neighbouring ranges together (shadows and midtones) or by less; a photo
+    whose tones are packed into few stops (a large `contrast_ev`) tolerates less. Works on raw and
+    JPEG photos; call `get_preview` afterwards to judge the result.
+    """
+    zones = {"shadows": shadows, "midtones": midtones, "highlights": highlights}
+    for name, value in zones.items():
+        error = _bad_number(value, name, -controls.TONE_BAND_LIMIT, controls.TONE_BAND_LIMIT)
+        if error:
+            return error
+    if not isinstance(auto_mask, bool):
+        return {"ok": False, "error": "bad_auto_mask", "message": "auto_mask must be true or false"}
+    values = controls.tone_band_values(zones)
+
+    def run() -> dict[str, Any]:
+        mask = _tone_mask(auto_mask)
+        if "error" in mask:
+            return mask
+        exposure = _tone_mask_ev(mask.get("exposure_position"), "exposure")
+        contrast = _tone_mask_ev(mask.get("contrast_position"), "contrast")
+        position = mask.get("contrast_position")
+        spread = contrast if contrast is not None else (  # at the end of the slider's range: assume its extreme
+            _TONE_MASK_RANGES["contrast"][1] if isinstance(position, (int, float)) and position >= 1.0
+            else _TONE_MASK_RANGES["contrast"][0] if isinstance(position, (int, float)) else 0.0)
+        steepest = controls.tone_steepness(values, spread)
+        if steepest >= 1.0:
+            return {"error": "these values would squeeze the tones together or swap their order: a range is lifted "
+                             "or lowered much more than its neighbour"
+                             + (f" (the photo's tones are spread over a mask contrast of {contrast:+.1f} EV, "
+                                "which makes this worse)" if contrast is not None and contrast > 0.3 else "")
+                             + f". Estimated steepness {steepest:.2f}, limit 1. Use smaller values, or move the "
+                               "neighbouring range the same way."
+                             + (" The mask was fitted; no band was changed." if auto_mask else ""),
+                    "code": "tone_curve_too_steep"}
+        spec = ";".join(f"{name}={value!r}" for name, value in zip(controls.TONE_BANDS, values))
+        done = _set_verified("tone_equalizer", (spec,), "toneequal", _tone_bands_match(values))
+        if _failed(done):
+            return done if isinstance(done, dict) else {"error": "unexpected reply from darktable"}
+        applied = done.get("bands") or {}
+        reply: dict[str, Any] = {
+            "zones_ev": zones,
+            "bands_ev": {name: round(applied[name], 3) for name in controls.TONE_BANDS if name in applied},
+            "mask": {"exposure_ev": exposure, "contrast_ev": contrast, "fitted": bool(auto_mask),
+                     "exposure_moved": mask.get("exposure_moved"), "contrast_moved": mask.get("contrast_moved")},
+            "steepness": round(steepest, 2),
+        }
+        warnings = []
+        if steepest >= 0.6:
+            warnings.append("steep change between neighbouring ranges: tones in between are squeezed together "
+                            "and may look flat or harsh; use smaller values or check with get_preview")
+        if auto_mask and not (mask.get("exposure_moved") or mask.get("contrast_moved")):
+            warnings.append("the auto-fit did not move the mask sliders: either the mask was already centred "
+                            "or darktable was busy; check with get_preview")
+        if warnings:
+            reply["warnings"] = warnings
+        return reply
+
+    return _guard(run)
+
+
+@mcp.tool()
+def color_equalizer(hue: str, saturation: float | None = None, brightness: float | None = None,
+                    hue_shift: float | None = None) -> dict[str, Any]:
+    """Change one colour range of the photo (its saturation, brightness and/or hue), with darktable's
+    color equalizer. Other colours and greys stay as they are.
+
+    hue: the colour range: red, orange, yellow, green, cyan, blue, lavender or magenta. Plain names
+    work too: skin (= orange), sky (= blue), foliage or grass (= green), teal (= cyan), purple or
+    violet (= lavender), pink (= magenta).
+    saturation: darktable's own percent scale for that colour's saturation, -100 to +100; 0 = unchanged.
+    It is not a percent of the colour's chroma: measured on saturated test colours, -50 took the chroma of
+    green down by about 80% (raw photo: 70%), of blue by 30% to 60%, and +50 raised red's by about 27%,
+    so start with half of what you want and check with `get_preview`.
+    brightness: the same scale for that colour's lightness, -100 to +100; 0 = unchanged.
+    hue_shift: degrees to rotate that colour, -180 to +180; positive moves it towards the next hue in
+    the list above (red -> orange -> yellow ... -> magenta), negative the other way. A saturated colour
+    can turn by less than asked (blue +30 turned a test patch by 9 degrees, a blue in a raw photo by 21).
+    Give at least one of the three; the ones left out are not touched. Call it once per colour
+    range; earlier colours keep their settings. To undo one, pass 0 for each value you changed.
+    The change fades smoothly into the neighbouring hues: the next hue on each side moves a good part
+    of the way (measured: green -50 also took cyan's chroma down by 30% in a raw photo), hues two or more
+    steps away by only a few percent. Greys do not change. Use `saturation` / `vibrance` for the whole
+    picture, and `add_parametric_mask` (hue) when only part of the picture in that colour should change.
+    The wide-range options of the module are `color_white_level`, `color_threshold`, `color_contrast`,
+    `color_hue_curve` (set with `set_control`).
+
+    darktable sometimes ignores a slider change made right after the darkroom was re-entered (each
+    `get_preview` does that); this tool reads the edit back and repeats the change until it is kept, so
+    it takes a few seconds, and reports `not_applied` if darktable never keeps it. Works on raw and JPEG
+    photos; call `get_preview` afterwards.
+    """
+    if not isinstance(hue, str):
+        return {"ok": False, "error": "bad_hue", "message": "hue must be text such as 'green'"}
+    name = hue.strip().lower()
+    name = controls.COLOR_ALIASES.get(name, name)
+    if name not in controls.COLOR_HUES:
+        return {"ok": False, "error": "unknown_hue",
+                "message": f"'{hue}' is not a colour range. Valid: {list(controls.COLOR_HUES)}; "
+                           f"also {sorted(controls.COLOR_ALIASES)}"}
+    for label, value, limit in (("saturation", saturation, 100.0), ("brightness", brightness, 100.0),
+                                ("hue_shift", hue_shift, 180.0)):
+        if value is not None:
+            error = _bad_number(value, label, -limit, limit)
+            if error:
+                return error
+    if saturation is None and brightness is None and hue_shift is None:
+        return {"ok": False, "error": "nothing_to_set",
+                "message": "give at least one of saturation, brightness or hue_shift"}
+    # darktable stores saturation and brightness as multipliers (1 = unchanged); its sliders show percent.
+    stored_saturation = None if saturation is None else 1.0 + saturation / 100.0
+    stored_brightness = None if brightness is None else 1.0 + brightness / 100.0
+
+    def run() -> dict[str, Any]:
+        shift = None if hue_shift is None else float(hue_shift)
+        done = _set_verified("color_equalizer", (name, stored_saturation, stored_brightness, shift), "colorequal",
+                             _color_params_match(name, stored_saturation, stored_brightness, shift))
+        if _failed(done):
+            return done if isinstance(done, dict) else {"error": "unexpected reply from darktable"}
+        applied = done.get("applied") or {}
+        reply: dict[str, Any] = {"hue": name}
+        if "saturation" in applied:
+            reply["saturation_percent"] = round((applied["saturation"] - 1.0) * 100.0, 2)
+        if "brightness" in applied:
+            reply["brightness_percent"] = round((applied["brightness"] - 1.0) * 100.0, 2)
+        if "hue_shift" in applied:
+            reply["hue_shift_degrees"] = round(applied["hue_shift"], 2)
+        return reply
+
+    return _guard(run)
 
 
 MAX_RECIPE_STEPS = 50
@@ -846,6 +2040,320 @@ def contact_sheet(paths_or_folder: str | list[str], columns: int = 6) -> Image:
         return Image(data=buffer.getvalue(), format="jpeg")
 
 
+# ---- drawn masks and retouch (sidecar round trip) -----------------------------------------
+
+_OPERATION_NAME = re.compile(r"[a-z0-9_]{1,32}")
+
+
+def _mask_error(exc: masks.MaskError) -> dict[str, Any]:
+    payload = {"ok": False, "error": exc.code, "message": str(exc)}
+    if exc.hint:
+        payload["hint"] = exc.hint
+    return payload
+
+
+def _operation(module: Any) -> tuple[str | None, dict[str, Any] | None]:
+    """Resolve a friendly module name (or darktable's internal one) to the internal name."""
+    error = _bad_text(module, "module", 64, required=True)
+    if error:
+        return None, error
+    name = module.strip().lower()
+    name = controls.MODULES.get(name, name)
+    if not _OPERATION_NAME.fullmatch(name):
+        return None, {"ok": False, "error": "unknown_module",
+                      "message": f"'{module}' is not a module name. Friendly names: {sorted(controls.MODULES)}; "
+                                 "darktable's internal names (e.g. 'exposure', 'colorbalancergb') also work."}
+    return name, None
+
+
+_extra_instances: set[str] = set()   # modules that have extra instances on the photo last read
+
+
+def _note_extra_instances(sidecar: masks.Sidecar) -> None:
+    _extra_instances.clear()
+    _extra_instances.update(item.operation for item in sidecar.active_history() if item.multi_priority > 0)
+
+
+def _sidecar_edit(edit, write: bool = True, with_info: bool = False) -> dict[str, Any]:
+    """Flush the open photo's edit to its sidecar, run `edit(sidecar, geometry)` on a copy and
+    load the result back into darktable as one undoable step. With `with_info`, `edit` also
+    receives darktable's report on the photo (id, filename, size, is_raw) as a third argument."""
+    try:
+        info = bridge.call("sidecar_info", timeout=90)
+        if not isinstance(info, dict) or info.get("error"):
+            message = info.get("error") if isinstance(info, dict) else "unexpected reply from darktable"
+            return {"ok": False, "error": "darktable_error", "message": message}
+        sidecar_path = Path(str(info.get("sidecar", "")))
+        if not sidecar_path.is_file():
+            return {"ok": False, "error": "no_sidecar", "message": f"no XMP sidecar found at {sidecar_path}",
+                    "hint": "Masks are written through the sidecar. In darktable preferences > storage, set "
+                            "'write sidecar file for each image' to 'on import' or 'after edit'."}
+        sidecar = masks.Sidecar.parse(sidecar_path.read_text(encoding="utf-8"))
+        width, height = int(info.get("width") or 0), int(info.get("height") or 0)
+        if width <= 0 or height <= 0:
+            return {"ok": False, "error": "darktable_error", "message": "darktable did not report the image size"}
+        final_w, final_h = int(info.get("final_width") or 0), int(info.get("final_height") or 0)
+        swapped = None
+        if final_w > 0 and final_h > 0 and width != height and final_w != final_h:
+            swapped = (final_w > final_h) != (width > height)
+        image_path = Path(str(info.get("path", ""))) / str(info.get("filename", ""))
+        geometry = sidecar.geometry(width, height, masks.read_exif_orientation(image_path), swapped)
+        _note_extra_instances(sidecar)
+        result = edit(sidecar, geometry, info) if with_info else edit(sidecar, geometry)
+        _note_extra_instances(sidecar)
+        if write:
+            fd, tmp = tempfile.mkstemp(suffix=".xmp", prefix="dtmcp_masks_")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(sidecar.to_text())
+                applied = bridge.call("apply_sidecar", Path(tmp).as_posix(), timeout=90)
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            if isinstance(applied, dict) and applied.get("error"):
+                return {"ok": False, "error": "darktable_error", "message": applied["error"]}
+        result["image"] = info.get("filename")
+        return {"ok": True, "result": result}
+    except masks.MaskError as exc:
+        return _mask_error(exc)
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+
+
+def _bad_instance(instance: Any) -> dict[str, Any] | None:
+    return _bad_int(instance, "instance", 0, masks.MAX_INSTANCE)
+
+
+@mcp.tool()
+def add_module_instance(module: str, name: str = "", settings: dict | None = None) -> dict[str, Any]:
+    """Add a second (third, ...) instance of a module, so one module can do two local jobs.
+
+    A module carries one mask, so "brighten the face AND darken the sky" needs two exposure
+    instances: the first brightens the face, the second darkens the sky, each with its own mask.
+    The new instance starts as a copy of the module's first instance (its current settings), switched
+    on, with blending at its default (no mask, opacity 100), and runs right after the existing ones.
+    The module must already be part of the edit (set one of its controls first). Returns the new
+    `instance` number (1 for the first extra one); pass it as `instance=` to `add_mask`,
+    `add_parametric_mask`, `set_blend`, `clear_mask` and `set_control`. (`adjust`, `apply_look` and
+    recipes still act on one instance only, the one darktable last used: avoid them while a module
+    has extra instances.)
+    Not available for modules darktable runs once (white balance, input/output colour profile, crop,
+    orientation, demosaic, ...) or that have no blending.
+    - `name`: optional label shown in darktable's module header (default: the instance number).
+    - `settings`: optional parameter overrides applied to the new instance. Supported for
+      "exposure": {"exposure": EV -18..18, "black": -1..1}. For other modules leave it out and
+      change the instance's controls with `set_control(control, value, instance=N)`.
+    Example, bright face and darker sky: `set_control("exposure", 0.5)`; `add_mask("exposure",
+    [face ellipse])`; `add_module_instance("exposure", settings={"exposure": -0.7})` -> instance 1;
+    `add_mask("exposure", [{"type": "gradient", "x": 0.5, "y": 0.4, "rotation": 90}], instance=1)`.
+    Check with `get_preview(show_masks=true)`. `remove_module_instance` switches an instance off.
+    """
+    operation, error = _operation(module)
+    if error:
+        return error
+    error = _bad_text(name, "name", masks.INSTANCE_NAME_MAX)
+    if error:
+        return error
+    return _sidecar_edit(lambda sidecar, _geometry: masks.add_instance(sidecar, operation, name, settings))
+
+
+@mcp.tool()
+def remove_module_instance(module: str, instance: int) -> dict[str, Any]:
+    """Switch off an extra instance made with `add_module_instance`, so it no longer affects the photo.
+
+    The instance is disabled rather than deleted (a sidecar edit cannot delete history), so its
+    number stays taken; `list_masks` still shows it with `enabled: false`. Instance 0 is the module
+    itself: use `set_module` to switch that off."""
+    operation, error = _operation(module)
+    if error:
+        return error
+    error = _bad_instance(instance)
+    if error:
+        return error
+    return _sidecar_edit(lambda sidecar, _geometry: masks.remove_instance(sidecar, operation, instance))
+
+
+@mcp.tool()
+def add_mask(module: str, shapes: list[dict], invert: bool = False, replace: bool = False,
+             instance: int = 0) -> dict[str, Any]:
+    """Limit a module's effect to drawn shapes on the photo open in the darkroom (a local edit).
+
+    Positions are fractions of the photo as shown by `get_preview`: x 0 = left edge, 1 = right;
+    y 0 = top, 1 = bottom. Sizes (radius, feather) are fractions of the photo's width.
+    Each shape is an object:
+    - {"type": "circle", "x": 0.5, "y": 0.4, "radius": 0.1}
+    - {"type": "ellipse", "x": .., "y": .., "radius_x": 0.2, "radius_y": 0.1, "rotation": 0}
+      (rotation in degrees, clockwise)
+    - {"type": "polygon", "points": [[x, y], [x, y], [x, y], ...]}  (3+ points; straight edges, or
+      with `"smooth": true` a closed smooth curve passing through every point, like darktable's own
+      path tool: use it to trace a person, an animal or any rounded outline with 6-12 points)
+    - {"type": "gradient", "x": 0.5, "y": 0.4, "rotation": 90, "softness": 0.5}
+      The line passes through (x, y); the mask fades out towards `rotation` (0 = right,
+      90 = down, 180 = left, 270 = up). 90 covers everything above the line (a sky);
+      270 covers everything below it (a foreground).
+    Optional on every shape: "feather" (soft edge width, default 0.02), "opacity" (0..1) and
+    "combine" ("union" default, "intersection", "difference", "exclusion") for the 2nd+ shape.
+
+    `module` is the module to restrict, e.g. "exposure", "color_balance", "shadows_highlights"
+    (darktable's internal names also work). The module must already be part of the edit: set one
+    of its controls first, then mask it. `invert=true` applies the module everywhere except the
+    shapes. `replace=true` discards the module's existing mask instead of adding to it.
+    `instance` picks which instance of the module is masked: 0 (default) is the module itself, 1, 2, ...
+    are the extra instances made by `add_module_instance` (each carries its own mask).
+    Always call `get_preview` afterwards to check the mask landed where intended.
+    """
+    operation, error = _operation(module)
+    if error:
+        return error
+    if not isinstance(invert, bool) or not isinstance(replace, bool):
+        return {"ok": False, "error": "bad_flag", "message": "invert and replace must be booleans"}
+    error = _bad_instance(instance)
+    if error:
+        return error
+    return _sidecar_edit(lambda sidecar, geometry: masks.add_mask(
+        sidecar, operation, shapes, geometry, invert=invert, replace_existing=replace, instance=instance))
+
+
+@mcp.tool()
+def clear_mask(module: str, kind: str = "all", instance: int = 0) -> dict[str, Any]:
+    """Remove a module's mask so it affects the whole photo again.
+
+    `kind` "all" (default) removes the drawn mask and the parametric (luminance/hue/chroma) mask;
+    "drawn" or "parametric" removes just that one and keeps the other. Opacity and blend mode
+    (`set_blend`) are kept. Use module "retouch" to remove every retouch spot. `instance` is the
+    module instance whose mask is removed (0 = the module itself, see `add_module_instance`)."""
+    operation, error = _operation(module)
+    if error:
+        return error
+    if kind not in ("all", "drawn", "parametric"):
+        return {"ok": False, "error": "bad_kind", "message": "kind must be 'all', 'drawn' or 'parametric'"}
+    error = _bad_instance(instance)
+    if error:
+        return error
+    return _sidecar_edit(lambda sidecar, _geometry: masks.clear_mask(
+        sidecar, operation, instance=instance, kind=kind))
+
+
+@mcp.tool()
+def list_masks() -> dict[str, Any]:
+    """List the modules on the open photo that carry masks, retouch spots or a changed opacity or
+    blend mode. For each: its drawn shapes (positions in the same 0..1 preview coordinates
+    `add_mask` uses), its `blend` settings (opacity, blend mode, mask mode, mask refinement) and
+    its `parametric` ranges (channel, low, high, soft; a hue range with low > high wraps). Every
+    entry has an `instance` number (0 = the module itself; extra instances from `add_module_instance`
+    are always listed, with their `name`). A polygon reports `smooth` (true = curved outline)."""
+    return _sidecar_edit(masks.list_masks, write=False)
+
+
+@mcp.tool()
+def retouch(spots: list[dict], replace: bool = False) -> dict[str, Any]:
+    """Remove blemishes, dust spots or distractions with darktable's retouch module.
+
+    Each spot is a shape (same coordinates as `add_mask`: fractions of the `get_preview` image,
+    sizes as fractions of its width) plus a mode:
+    - {"x": 0.42, "y": 0.31, "radius": 0.015, "mode": "heal"}
+    - {"x": .., "y": .., "radius": .., "mode": "clone", "source_x": 0.5, "source_y": 0.3}
+    - {"type": "ellipse" | "polygon", ...} work too (not gradient).
+    Modes: "heal" (default; copies texture from the source and blends tone and color to match
+    the surroundings — best for skin, sky, dust), "clone" (exact copy of the source area),
+    "blur" (softens; optional "blur_radius" 0.1-200), "fill" (flat fill; optional
+    "fill_color": [r, g, b] 0..1 and "fill_brightness" -1..1).
+    For heal and clone, `source_x`/`source_y` is where the replacement pixels come from: pick a
+    clean area of similar texture and lighting close to the spot. If omitted, a point just
+    beside the spot is used (reported back) — check it does not contain another object.
+    Make the radius slightly larger than the defect. Spots add to existing ones unless
+    `replace=true`. Call `get_preview` afterwards to check; `clear_mask("retouch")` removes all.
+    """
+    if not isinstance(replace, bool):
+        return {"ok": False, "error": "bad_flag", "message": "replace must be a boolean"}
+    return _sidecar_edit(lambda sidecar, geometry: masks.add_retouch(
+        sidecar, spots, geometry, replace_existing=replace))
+
+
+@mcp.tool()
+def set_blend(module: str, opacity: float | None = None, blend_mode: str | None = None,
+              mask_feather: float | None = None, mask_blur: float | None = None,
+              mask_contrast: float | None = None, mask_brightness: float | None = None,
+              instance: int = 0) -> dict[str, Any]:
+    """Change how strongly a module's effect is mixed into the photo, and how it is mixed.
+
+    Only the arguments you give change; everything else on the module stays as it is. The module
+    must already be part of the edit (set one of its controls first), as for `add_mask`.
+    - `opacity` 0-100 (%): 100 = full effect, 50 = half of it, 0 = none. Works with or without a
+      mask; a quick way to tone an effect down without changing its control (the mix is done in
+      linear light, so exposure +1 EV at 50% comes out near +0.6 EV). Opacity 100 with blend_mode
+      "normal" and no mask switches blending off again.
+    - `blend_mode`: "normal" (default), "multiply", "screen", "overlay", "softlight", "hardlight",
+      "lighten", "darken", "difference", "average", "addition", "subtract". Not every mode exists in
+      every module: in scene-referred RGB modules (exposure, color balance rgb, sigmoid, ...) only
+      normal, multiply, difference, average, addition and subtract are offered; an unavailable mode
+      is refused with the list of valid ones. Look at `get_preview` afterwards: modes other than
+      "normal" can change the result drastically.
+    - Mask refinement, only for a module that has a mask (`add_mask` / `add_parametric_mask`):
+      `mask_feather` 0-250 px (edge-aware softening that follows the photo's edges), `mask_blur`
+      0-100 px (plain blur of the mask, for a soft edge), `mask_contrast` -100..100 (positive makes
+      the mask edge harder, negative softer), `mask_brightness` -100..100 (positive grows the
+      masked area, negative shrinks it). Pixel sizes refer to the full-resolution photo.
+    `instance` picks the module instance (0 = the module itself; see `add_module_instance`).
+    Returns the module's resulting opacity, blend mode and mask settings.
+    """
+    operation, error = _operation(module)
+    if error:
+        return error
+    error = _bad_instance(instance)
+    if error:
+        return error
+    return _sidecar_edit(lambda sidecar, _geometry: masks.set_blend(
+        sidecar, operation, opacity=opacity, blend_mode=blend_mode, mask_feather=mask_feather,
+        mask_blur=mask_blur, mask_contrast=mask_contrast, mask_brightness=mask_brightness,
+        instance=instance))
+
+
+@mcp.tool()
+def add_parametric_mask(module: str, channel: str, low: float, high: float, soft: float | None = None,
+                        invert: bool = False, replace: bool = False, instance: int = 0) -> dict[str, Any]:
+    """Limit a module to a range of tones or colours of the photo (a luminosity or colour mask).
+
+    The mask looks at the module's INPUT picture, so it follows the photo's own tones: "shadows
+    only" stays on the shadows wherever they are, with no shape to draw. `channel`:
+    - "luminance": brightness 0-100 as an sRGB image shows it (0 black, ~46 mid grey, 100 white;
+      anything brighter than white counts as 100). Shadows: low=0, high=30. Highlights: low=70,
+      high=100. Midtones: low=35, high=65.
+    - "hue": colour-wheel angle 0-360 (0 red, 30 orange/skin, 60 yellow, 120 green, 180 cyan,
+      240 blue, 300 magenta). `low` > `high` wraps through red: low=330, high=30 is "the reds".
+      Accurate to about 3 degrees for ordinary photographic colours, up to 10 for fully
+      saturated ones. Neutral greys have no hue and are selected by ranges that contain cyan
+      (~183); combine with a chroma mask (see below) to leave them out.
+    - "chroma": colour strength 0-100 (0 neutral grey; ~40 a muted colour; 70+ very saturated).
+    `low`..`high` is the fully selected range; `soft` is the width of the fade on each side
+    (same units; defaults 10 for luminance and chroma, 15 for hue) so edges do not show.
+    `invert=true` selects everything except the range. hue and chroma need a module that blends in
+    scene-referred RGB (exposure, color balance rgb, sigmoid, filmic, ...); luminance also works in
+    display RGB and Lab modules. Not for modules that work on raw data.
+    Each call sets one channel; calls with different channels combine (hue AND chroma: only
+    saturated greens), and the same channel again replaces its range. A drawn mask on the module
+    is kept and combined: the module then affects only pixels inside the shapes AND in the range.
+    `replace=true` first discards all of the module's existing masks, drawn and parametric.
+    `instance` picks the module instance (0 = the module itself; see `add_module_instance`).
+    Examples: darken only the sky's bright part: exposure -0.7, then
+    add_parametric_mask("exposure", "luminance", 60, 100). Cool the shadows: set a colour
+    control, then luminance 0..35. Always `get_preview` afterwards; `list_masks` shows the range.
+    """
+    operation, error = _operation(module)
+    if error:
+        return error
+    if not isinstance(invert, bool) or not isinstance(replace, bool):
+        return {"ok": False, "error": "bad_flag", "message": "invert and replace must be booleans"}
+    error = _bad_instance(instance)
+    if error:
+        return error
+    return _sidecar_edit(lambda sidecar, _geometry: masks.add_parametric_mask(
+        sidecar, operation, channel, low, high, soft, invert=invert, replace_existing=replace,
+        instance=instance))
+
+
 @mcp.tool()
 def diagnose() -> dict[str, Any]:
     """Troubleshoot the darktable connection: gdbus path, whether darktable is running, version,
@@ -857,6 +2365,42 @@ def diagnose() -> dict[str, Any]:
 def darktable_guide() -> str:
     """Return guidance on translating plain-language photo requests into darktable controls."""
     return controls.INTENT_GUIDE
+
+
+@mcp.tool()
+def list_playbooks() -> dict[str, Any]:
+    """List the editing playbooks: tested step-by-step workflows (which tools, in what order, starting
+    values, what to check in the preview, common mistakes). Read the matching one with `get_playbook`
+    BEFORE a local edit, a retouch, a crop, a batch copy or a risky experiment."""
+    return {"ok": True, "result": {"playbooks": [
+        {"name": pb.name, "use_when": pb.use_when} for pb in playbooks.PLAYBOOKS.values()]}}
+
+
+@mcp.tool()
+def get_playbook(name: str) -> dict[str, Any]:
+    """Return one editing playbook by name (see `list_playbooks`): numbered steps naming the exact
+    tools and argument patterns, what to look at after each step, starting values and ranges, the
+    tools' limits and the common mistakes. Start with `local-edit-basics` for any masked edit."""
+    playbook = playbooks.get(name) if isinstance(name, str) else None
+    if playbook is None:
+        return {"ok": False, "error": "unknown_playbook",
+                "message": f"{name!r} is not a playbook. Valid names: {playbooks.names()}"}
+    return {"ok": True, "result": {"name": playbook.name, "use_when": playbook.use_when,
+                                   "playbook": playbook.body}}
+
+
+def _register_playbook_prompts() -> None:
+    """Offer every playbook as an MCP prompt too (clients that surface prompts list them for the user)."""
+    def make(playbook: playbooks.Playbook):
+        def prompt() -> str:
+            return f"Playbook {playbook.name}: {playbook.use_when}\n\n{playbook.body}"
+        return prompt
+
+    for playbook in playbooks.PLAYBOOKS.values():
+        mcp.prompt(name=playbook.name, description=playbook.use_when)(make(playbook))
+
+
+_register_playbook_prompts()
 
 
 @mcp.resource("darktable://guide")
