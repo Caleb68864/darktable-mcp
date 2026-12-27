@@ -50,6 +50,8 @@ _BLEND_SIZE = 420
 _OFF_MASK_MODE, _OFF_MASK_COMBINE, _OFF_MASK_ID = 0, 20, 24
 MASK_ENABLED, MASK_DRAWN = 1, 2
 COMBINE_INVERT_DRAWN = 0x04  # DEVELOP_COMBINE_MASKS_POS
+MASK_PARAMETRIC, MASK_RASTER = 4, 8
+COMBINE_INVERT_ALL, COMBINE_INCLUSIVE = 0x01, 0x02
 
 # retouch
 RETOUCH_ALGORITHMS = {"clone": 1, "heal": 2, "blur": 3, "fill": 4}
@@ -696,8 +698,14 @@ def _without_group(forms: list[Form], group: Form) -> list[Form]:
     return [form for form in forms if form.id not in drop]
 
 
-def clear_mask(sidecar: Sidecar, operation: str, instance: int = 0) -> dict[str, Any]:
-    """Remove the drawn mask from `operation` (for retouch: remove every spot)."""
+def clear_mask(sidecar: Sidecar, operation: str, instance: int = 0, kind: str = "all") -> dict[str, Any]:
+    """Remove masks from `operation`: the drawn one, the parametric one, or both (`kind="all"`).
+
+    For retouch every spot is removed. Opacity and blend mode survive; when they are still at
+    their defaults the module goes back to "blending off".
+    """
+    if kind not in ("all", "drawn", "parametric"):
+        raise MaskError("bad_kind", "kind must be 'all', 'drawn' or 'parametric'")
     item = sidecar.latest(operation, instance)
     if item is None:
         raise MaskError("module_not_in_history", f"'{operation}' has no entry in this photo's edit history")
@@ -705,22 +713,30 @@ def clear_mask(sidecar: Sidecar, operation: str, instance: int = 0) -> dict[str,
     forms = sidecar.forms()
     group_id = struct.unpack_from("<i", blend, _OFF_MASK_ID)[0]
     group = _find(forms, group_id) if group_id else None
-    if group is None:
-        raise MaskError("no_mask", f"'{operation}' has no drawn mask")
-    removed = group.count
-    forms = _without_group(forms, group)
-    struct.pack_into("<i", blend, _OFF_MASK_ID, 0)
+    mode = struct.unpack_from("<I", blend, _OFF_MASK_MODE)[0]
+    drop_drawn = group is not None and kind in ("all", "drawn")
+    drop_parametric = bool(mode & MASK_PARAMETRIC) and operation != "retouch" and kind in ("all", "parametric")
+    if not (drop_drawn or drop_parametric):
+        label = {"all": "mask", "drawn": "drawn mask", "parametric": "parametric mask"}[kind]
+        raise MaskError("no_mask", f"'{operation}' has no {label}")
+    removed = group.count if drop_drawn else 0
     attributes = _entry_attributes(item)
-    if operation == "retouch":
-        attributes["params"] = encode_blob(_retouch_pack([], _retouch_unpack(item)[1]))
-    else:
-        mode = struct.unpack_from("<I", blend, _OFF_MASK_MODE)[0] & ~MASK_DRAWN
-        if mode == MASK_ENABLED:
-            mode = 0  # nothing but "uniformly" left: back to blending off
+    if drop_drawn:
+        forms = _without_group(forms, group)
+        struct.pack_into("<i", blend, _OFF_MASK_ID, 0)
+        mode &= ~MASK_DRAWN
+        if operation == "retouch":
+            attributes["params"] = encode_blob(_retouch_pack([], _retouch_unpack(item)[1]))
+    if drop_parametric:
+        mode &= ~MASK_PARAMETRIC
+        _reset_parametric(blend)
+    if operation != "retouch":
         struct.pack_into("<I", blend, _OFF_MASK_MODE, mode)
+        _collapse_uniform(blend)
     attributes["blendop_params"] = encode_blob(bytes(blend))
     num = sidecar.append_history(attributes, forms)
-    return {"module": operation, "history_item": num, "shapes_removed": removed}
+    return {"module": operation, "history_item": num, "shapes_removed": removed,
+            "parametric_removed": drop_parametric}
 
 
 def list_masks(sidecar: Sidecar, geometry: Geometry | None) -> dict[str, Any]:
@@ -738,14 +754,17 @@ def list_masks(sidecar: Sidecar, geometry: Geometry | None) -> dict[str, Any]:
         if len(blend) != _BLEND_SIZE:
             continue
         group = by_id.get(struct.unpack_from("<i", blend, _OFF_MASK_ID)[0])
-        if group is None or not group.is_group:
+        if group is not None and not group.is_group:
+            group = None
+        blending = describe_blend(blend)
+        if group is None and not blending["active"]:
             continue
         shapes = [describe_form(by_id[member[0]], geometry) for member in group.members()
-                  if member[0] in by_id]
+                  if member[0] in by_id] if group is not None else []
         modules.append({"module": operation, "instance": instance, "enabled": item.enabled,
                         "inverted": bool(struct.unpack_from("<I", blend, _OFF_MASK_COMBINE)[0]
-                                         & COMBINE_INVERT_DRAWN),
-                        "shapes": shapes})
+                                         & COMBINE_INVERT_DRAWN) and group is not None,
+                        "shapes": shapes, "blend": blending["blend"], "parametric": blending["parametric"]})
     return {"modules": modules, "form_count": len(forms),
             "warnings": list(geometry.warnings) if geometry else []}
 
@@ -875,4 +894,477 @@ def add_retouch(sidecar: Sidecar, spots: list[Any], geometry: Geometry,
     num = sidecar.append_history(attributes, forms)
     return {"module": "retouch", "history_item": num, "spots_added": len(placed),
             "spots_total": len(rows), "spots": placed, "warnings": list(geometry.warnings)}
+
+
+# ---- blend settings and parametric masks ----------------------------------------------------
+# Same sidecar route as drawn masks: patch the module's 420-byte blend blob (dt_develop_blend_params_t,
+# version 14) and append one history entry. Layouts and ranges follow darktable 5.6.0 (blend.h,
+# blend.c, blend_gui.c, blends/*.c) and were checked against real renders.
+
+_OFF_CST, _OFF_BLEND_MODE, _OFF_BLEND_PARAMETER, _OFF_OPACITY = 4, 8, 12, 16
+_OFF_BLENDIF, _OFF_FEATHER, _OFF_BLUR, _OFF_CONTRAST, _OFF_BRIGHTNESS = 28, 32, 40, 44, 48
+_OFF_BLENDIF_PARAMS, _OFF_BOOST = 68, 324
+
+CS_RAW, CS_LAB, CS_RGB_DISPLAY, CS_RGB_SCENE = 1, 2, 3, 4
+COLORSPACE_NAMES = {CS_RAW: "raw", CS_LAB: "Lab", CS_RGB_DISPLAY: "RGB (display)", CS_RGB_SCENE: "RGB (scene)"}
+
+BLEND_NORMAL = 0x18
+BLEND_REVERSE = 0x80000000
+# dt_develop_blend_mode_t values behind darktable's own names ("normal" is NORMAL2, "difference" DIFFERENCE2)
+BLEND_MODES = {"normal": 0x18, "multiply": 0x04, "screen": 0x09, "overlay": 0x0A, "softlight": 0x0B,
+               "hardlight": 0x0C, "lighten": 0x02, "darken": 0x03, "difference": 0x17, "average": 0x05,
+               "addition": 0x06, "subtract": 0x07}
+_BLEND_NAMES = {value: name for name, value in BLEND_MODES.items()}
+# Scene-referred RGB offers only these (blend_gui.c); blendif_rgb_jzczhz.c turns any other mode into
+# "normal" without a word, so the rest are refused there.
+_SCENE_BLEND_MODES = ("normal", "multiply", "difference", "average", "addition", "subtract")
+
+# slider ranges of darktable's blending panel
+FEATHER_RANGE, BLUR_RANGE, TONE_RANGE = (0.0, 250.0), (0.0, 100.0), (-100.0, 100.0)  # px, px, percent
+
+_DEFAULT_SOFT = {"luminance": 10.0, "chroma": 10.0, "hue": 15.0}
+_CZ_FULL = 0.03          # Cz (JzCzhz chroma) that "chroma 100" stands for; saturated sRGB primaries reach 0.013-0.025
+_JZ_BOOST_DEFAULT = -6.64385619  # log2(0.01): darktable's default boost factor for Jz and Cz (scene RGB)
+
+
+def blend_modes_for(cst: int) -> list[str]:
+    return list(_SCENE_BLEND_MODES) if cst == CS_RGB_SCENE else list(BLEND_MODES)
+
+
+def _u32(blend: bytes | bytearray, offset: int) -> int:
+    return struct.unpack_from("<I", blend, offset)[0]
+
+
+def _f32(blend: bytes | bytearray, offset: int) -> float:
+    return struct.unpack_from("<f", blend, offset)[0]
+
+
+def _require_blending(item: HistoryItem) -> tuple[bytearray, int]:
+    blend = _require_blend(item)
+    cst = struct.unpack_from("<i", blend, _OFF_CST)[0]
+    if cst not in COLORSPACE_NAMES:
+        raise MaskError("no_blending", f"'{item.operation}' has no blending settings in this edit (it may not "
+                        "support blending at all)",
+                        hint="Blending applies to image-processing modules such as exposure, color balance rgb "
+                             "or sigmoid, not to the fixed input/output stages.")
+    return blend, cst
+
+
+def _reset_parametric(blend: bytearray) -> None:
+    """Forget every parametric channel (what darktable's 'reset blend parameters' leaves behind)."""
+    cst = struct.unpack_from("<i", blend, _OFF_CST)[0]
+    struct.pack_into("<I", blend, _OFF_BLENDIF, 0)
+    struct.pack_into("<64f", blend, _OFF_BLENDIF_PARAMS, *([0.0, 0.0, 1.0, 1.0] * 16))
+    boost = [0.0] * 16
+    if cst == CS_RGB_SCENE:
+        boost[8] = boost[9] = boost[12] = boost[13] = _JZ_BOOST_DEFAULT
+    struct.pack_into("<16f", blend, _OFF_BOOST, *boost)
+
+
+def _collapse_uniform(blend: bytearray) -> None:
+    """With nothing left but "uniformly" at 100% normal, switch blending off like a fresh module."""
+    if (_u32(blend, _OFF_MASK_MODE) == MASK_ENABLED and abs(_f32(blend, _OFF_OPACITY) - 100.0) < 1e-6
+            and _u32(blend, _OFF_BLEND_MODE) == BLEND_NORMAL):
+        struct.pack_into("<I", blend, _OFF_MASK_MODE, 0)
+
+
+def _check_number(value: Any, name: str, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise MaskError("bad_value", f"'{name}' must be a number from {low:g} to {high:g}")
+    if not low <= value <= high:
+        raise MaskError("bad_value", f"'{name}' must be from {low:g} to {high:g} (got {value:g})")
+    return float(value)
+
+
+def _mask_mode_name(mode: int) -> str:
+    parts = [name for bit, name in ((MASK_DRAWN, "drawn"), (MASK_PARAMETRIC, "parametric"),
+                                    (MASK_RASTER, "raster")) if mode & bit]
+    return "+".join(parts) if parts else ("uniform" if mode & MASK_ENABLED else "off")
+
+
+def set_blend(sidecar: Sidecar, operation: str, opacity: Any = None, blend_mode: Any = None,
+              mask_feather: Any = None, mask_blur: Any = None, mask_contrast: Any = None,
+              mask_brightness: Any = None, instance: int = 0) -> dict[str, Any]:
+    """Change a module's opacity, blend mode and/or mask refinement; only what is given changes."""
+    given = {"opacity": opacity, "blend_mode": blend_mode, "mask_feather": mask_feather,
+             "mask_blur": mask_blur, "mask_contrast": mask_contrast, "mask_brightness": mask_brightness}
+    if all(value is None for value in given.values()):
+        raise MaskError("nothing_to_change", "give at least one of opacity, blend_mode, mask_feather, "
+                        "mask_blur, mask_contrast, mask_brightness")
+    item = sidecar.latest(operation, instance)
+    if item is None:
+        raise MaskError("module_not_in_history", f"'{operation}' has no entry in this photo's edit history",
+                        hint="Change one of the module's settings (or enable it) first. "
+                             f"Modules in the history: {sidecar.operations()}")
+    blend, cst = _require_blending(item)
+    mode = _u32(blend, _OFF_MASK_MODE)
+    if cst == CS_RAW and any(value is not None for key, value in given.items() if key != "opacity"):
+        raise MaskError("unsupported_colorspace", f"'{operation}' works on raw sensor data; only opacity can be "
+                        "changed for it (blend modes and mask refinement are not supported there)")
+
+    new_opacity = None if opacity is None else _check_number(opacity, "opacity", 0.0, 100.0)
+    refine = {}
+    for key, value, (low, high), offset, scale in (
+            ("mask_feather", mask_feather, FEATHER_RANGE, _OFF_FEATHER, 1.0),
+            ("mask_blur", mask_blur, BLUR_RANGE, _OFF_BLUR, 1.0),
+            ("mask_contrast", mask_contrast, TONE_RANGE, _OFF_CONTRAST, 0.01),
+            ("mask_brightness", mask_brightness, TONE_RANGE, _OFF_BRIGHTNESS, 0.01)):
+        if value is not None:
+            refine[offset] = _check_number(value, key, low, high) * scale
+    new_mode = None
+    if blend_mode is not None:
+        name = blend_mode.strip().lower().replace(" ", "").replace("_", "").replace("-", "") \
+            if isinstance(blend_mode, str) else ""
+        if name not in BLEND_MODES:
+            raise MaskError("unknown_blend_mode", f"unknown blend mode {blend_mode!r}; "
+                            f"valid modes: {blend_modes_for(cst)}")
+        if name not in blend_modes_for(cst):
+            raise MaskError("blend_mode_unavailable",
+                            f"'{name}' is not available for '{operation}', which blends in {COLORSPACE_NAMES[cst]}; "
+                            f"available there: {blend_modes_for(cst)}")
+        new_mode = BLEND_MODES[name] | (_u32(blend, _OFF_BLEND_MODE) & BLEND_REVERSE)
+    if refine and not mode & (MASK_DRAWN | MASK_PARAMETRIC):
+        raise MaskError("no_mask", f"'{operation}' has no mask to refine (feather, blur, contrast and "
+                        "brightness only act on a mask)",
+                        hint="Add one first with add_mask or add_parametric_mask.")
+
+    if new_opacity is not None:
+        struct.pack_into("<f", blend, _OFF_OPACITY, new_opacity)
+    if new_mode is not None:
+        struct.pack_into("<I", blend, _OFF_BLEND_MODE, new_mode)
+    for offset, value in refine.items():
+        struct.pack_into("<f", blend, offset, value)
+    if new_opacity is not None or new_mode is not None:
+        struct.pack_into("<I", blend, _OFF_MASK_MODE, mode | MASK_ENABLED)  # "uniformly" unless a mask is set
+        _collapse_uniform(blend)
+    attributes = _entry_attributes(item)
+    attributes["blendop_params"] = encode_blob(bytes(blend))
+    num = sidecar.append_history(attributes, sidecar.forms())
+    result = {"module": operation, "history_item": num, **describe_blend(blend)["blend"]}
+    if not item.enabled:
+        result["warnings"] = [f"'{operation}' is switched off, so its blending has no visible effect yet"]
+    return result
+
+
+# -- parametric masks --
+
+def _srgb_decode(value: float) -> float:
+    return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+
+def _srgb_encode(value: float) -> float:
+    value = max(value, 0.0)
+    return value * 12.92 if value <= 0.0031308 else 1.055 * value ** (1 / 2.4) - 0.055
+
+
+def _lab_lightness(y: float) -> float:
+    """CIE L* (0..100) of a relative luminance."""
+    return 903.2963 * y if y <= 216 / 24389 else 116.0 * y ** (1 / 3) - 16.0
+
+
+def _lab_luminance(lightness: float) -> float:
+    return lightness / 903.2963 if lightness <= 8.0 else ((lightness + 16.0) / 116.0) ** 3
+
+
+def _luminance_param(cst: int):
+    """Friendly 0..100 "brightness" (the value an sRGB image shows for that grey) -> channel parameter."""
+    def to_param(value: float) -> float:
+        if value <= 0.0:
+            return 0.0
+        if value >= 100.0:
+            return 1.0  # exactly 1 keeps the top of the range open, so over-bright pixels stay selected
+        luminance = _srgb_decode(value / 100.0)
+        return _lab_lightness(luminance) / 100.0 if cst == CS_LAB else luminance
+    return to_param
+
+
+def _luminance_value(cst: int, param: float) -> float:
+    if param <= 0.0:
+        return 0.0
+    if param >= 1.0:
+        return 100.0
+    luminance = _lab_luminance(param * 100.0) if cst == CS_LAB else param
+    return 100.0 * _srgb_encode(luminance)
+
+
+def _jzazbz_hue(rgb: tuple[float, float, float]) -> float:
+    """Hue (fraction of a turn) of an sRGB colour in JzAzBz, as darktable's dt_XYZ_2_JzAzBz computes it."""
+    r, g, b = (_srgb_decode(c) for c in rgb)
+    x = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b
+    y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b
+    z = 0.0193339 * r + 0.1191920 * g + 0.9503041 * b
+    xp, yp = 1.15 * x - 0.15 * z, 0.66 * y - (0.66 - 1.0) * x
+    lms = [0.41478972 * xp + 0.57999900 * yp + 0.01464800 * z,
+           -0.2015100 * xp + 1.1206490 * yp + 0.0531008 * z,
+           -0.0166008 * xp + 0.2648000 * yp + 0.6684799 * z]
+    c1, c2, c3, n, p = 0.8359375, 18.8515625, 18.6875, 0.159301758, 134.034375
+    lms = [((c1 + c2 * (max(v / 10000.0, 0.0) ** n)) / (1.0 + c3 * (max(v / 10000.0, 0.0) ** n))) ** p for v in lms]
+    az = 3.524000 * lms[0] - 4.066708 * lms[1] + 0.542708 * lms[2]
+    bz = 0.199076 * lms[0] + 1.096799 * lms[1] - 1.295875 * lms[2]
+    return (math.atan2(bz, az) / (2.0 * math.pi)) % 1.0
+
+
+_WHEEL_SATURATION, _WHEEL_VALUE = 0.65, 0.85  # a typical photographic colour; saturated primaries land a few degrees off
+
+
+def _wheel_rgb(degrees: float) -> tuple[float, float, float]:
+    """sRGB colour at a position of the standard colour wheel (0 red, 120 green, 240 blue)."""
+    sector, fraction = divmod((degrees % 360.0) / 60.0, 1.0)
+    rise, fall = fraction, 1.0 - fraction
+    pure = [(1.0, rise, 0.0), (fall, 1.0, 0.0), (0.0, 1.0, rise), (0.0, fall, 1.0), (rise, 0.0, 1.0),
+            (1.0, 0.0, fall)][int(sector) % 6]
+    return tuple(_WHEEL_VALUE * (1.0 - _WHEEL_SATURATION + _WHEEL_SATURATION * c) for c in pure)  # type: ignore[return-value]
+
+
+_HUE_TABLE: list[float] = []
+
+
+def _hue_table() -> list[float]:
+    """JzAzBz hue (unwrapped, increasing) for each whole degree of the colour wheel, plus a closing entry."""
+    if not _HUE_TABLE:
+        values = [_jzazbz_hue(_wheel_rgb(float(degree))) for degree in range(360)]
+        unwrapped = [values[0]]
+        for value in values[1:]:
+            unwrapped.append(unwrapped[-1] + ((value - unwrapped[-1]) % 1.0))
+        unwrapped.append(unwrapped[0] + 1.0)
+        _HUE_TABLE.extend(unwrapped)
+    return _HUE_TABLE
+
+
+def _scene_hue_param(degrees: float) -> float:
+    table = _hue_table()
+    degrees %= 360.0
+    index = min(int(degrees), 359)
+    value = table[index] + (table[index + 1] - table[index]) * (degrees - index)
+    return value % 1.0
+
+
+def _scene_hue_degrees(param: float) -> float:
+    table = _hue_table()
+    value = param if param >= table[0] else param + 1.0
+    lo, hi = 0, 360
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (mid, hi) if table[mid] <= value else (lo, mid)
+    span = table[lo + 1] - table[lo]
+    return (lo + ((value - table[lo]) / span if span else 0.0)) % 360.0
+
+
+@dataclass(frozen=True)
+class _Channel:
+    name: str
+    index: int            # position in blendif_parameters (input side)
+    circular: bool
+    to_param: Any
+    from_param: Any
+    boost: float = 0.0    # exponent stored in blendif_boost_factors
+    unit: str = ""
+
+
+def _channel(name: str, cst: int) -> _Channel:
+    if cst == CS_RAW:
+        raise MaskError("unsupported_colorspace", "parametric masks are not supported for modules that work on "
+                        "raw sensor data")
+    if name == "luminance":
+        return _Channel(name, 0, False, _luminance_param(cst), lambda p, c=cst: _luminance_value(c, p), unit="0-100")
+    if cst == CS_RGB_SCENE and name == "hue":
+        return _Channel(name, 10, True, _scene_hue_param, _scene_hue_degrees, unit="degrees 0-360")
+    if cst == CS_RGB_SCENE and name == "chroma":
+        return _Channel(name, 9, False, lambda v: v / 100.0, lambda p: 100.0 * min(p, 1.0),
+                        boost=math.log2(_CZ_FULL), unit="0-100")
+    raise MaskError("unsupported_channel", f"'{name}' masks are not supported for modules that blend in "
+                    f"{COLORSPACE_NAMES[cst]}; supported there: {parametric_channels_for(cst)}")
+
+
+def parametric_channels_for(cst: int) -> list[str]:
+    return ["luminance", "hue", "chroma"] if cst == CS_RGB_SCENE else (
+        ["luminance"] if cst in (CS_LAB, CS_RGB_DISPLAY) else [])
+
+
+def _linear_points(low: float, high: float, soft: float) -> list[float]:
+    return [max(0.0, low - soft), low, high, min(100.0, high + soft)]
+
+
+def _circular_points(low: float, high: float, soft: float, to_param) -> tuple[list[float], bool, bool]:
+    """Trapezoid for a hue range that may wrap around the colour wheel.
+
+    A channel's parameters live on 0..1 and cannot wrap, so a range that crosses the seam is stored as
+    the inverse of the complementary trapezoid. Returns (4 parameters, inverted, soft edge cut at seam).
+    """
+    width = (high - low) % 360.0
+    degrees = [low - soft, low, low + width, low + width + soft]
+    fractions = [to_param(d % 360.0) for d in degrees]
+    q = [fractions[0]]
+    for before, after in zip(fractions, fractions[1:]):
+        step = after - before
+        q.append(q[-1] + (step + 1.0 if step < -0.5 else max(step, 0.0)))
+    if q[3] <= 1.0:
+        return q, False, False
+    if q[1] > 1.0:            # the seam falls inside the rising ramp: start the ramp at the seam instead
+        return [0.0, q[1] - 1.0, q[2] - 1.0, q[3] - 1.0], False, True
+    if q[2] >= 1.0:           # the seam falls inside the plateau: store the complement, inverted
+        return [q[2] - 1.0, q[3] - 1.0, q[0], q[1]], True, False
+    return [q[0], q[1], q[2], 1.0], False, True   # the seam falls inside the falling ramp: end it there
+
+
+def _trapezoid_weight(params: list[float], value: float) -> float:
+    """The weight darktable's _blendif_compute_factor gives `value` for a channel's 4 parameters."""
+    p0, p1, p2, p3 = params
+    if value <= p0:
+        return 0.0
+    if value < p1:
+        return (value - p0) / max(0.001, p1 - p0)
+    if value <= p2:
+        return 1.0
+    if value < p3:
+        return 1.0 - (value - p2) / max(0.001, p3 - p2)
+    return 0.0
+
+
+def add_parametric_mask(sidecar: Sidecar, operation: str, channel: Any, low: Any, high: Any, soft: Any = None,
+                        invert: bool = False, replace_existing: bool = False, instance: int = 0) -> dict[str, Any]:
+    """Limit `operation` to a range of tones or colours of its own input (a parametric mask)."""
+    names = ("luminance", "hue", "chroma")
+    channel_name = channel.strip().lower() if isinstance(channel, str) else ""
+    if channel_name not in names:
+        raise MaskError("unknown_channel", f"channel must be one of {list(names)}")
+    item = sidecar.latest(operation, instance)
+    if item is None:
+        raise MaskError("module_not_in_history", f"'{operation}' has no entry in this photo's edit history",
+                        hint="Change one of the module's settings (or enable it) first, then add the mask. "
+                             f"Modules in the history: {sidecar.operations()}")
+    blend, cst = _require_blending(item)
+    spec = _channel(channel_name, cst)
+    top = 360.0 if spec.circular else 100.0
+    low_v = _check_number(low, "low", 0.0, top)
+    high_v = _check_number(high, "high", 0.0, top)
+    soft_v = _check_number(_DEFAULT_SOFT[channel_name] if soft is None else soft, "soft", 0.0, top / 2)
+    warnings: list[str] = []
+    if spec.circular:
+        width = (high_v - low_v) % 360.0
+        if width == 0.0:
+            raise MaskError("bad_range", "low and high must differ (use 0-360 only for 'everything', which "
+                            "needs no mask); a range with low > high wraps around, e.g. 330 to 30 for reds")
+        if width + 2 * soft_v >= 360.0:
+            raise MaskError("bad_range", f"a {width:g} degree range with soft={soft_v:g} fades all the way "
+                            "round the colour wheel; use a smaller soft")
+    else:
+        if low_v >= high_v:
+            raise MaskError("bad_range", "low must be smaller than high")
+        if low_v <= 0.0 and high_v >= 100.0:
+            raise MaskError("bad_range", "0 to 100 covers everything, so it would not restrict anything")
+
+    forms = sidecar.forms()
+    mode = _u32(blend, _OFF_MASK_MODE)
+    combine = _u32(blend, _OFF_MASK_COMBINE)
+    if replace_existing:
+        group = _find(forms, struct.unpack_from("<i", blend, _OFF_MASK_ID)[0])
+        if group is not None:
+            forms = _without_group(forms, group)
+        struct.pack_into("<i", blend, _OFF_MASK_ID, 0)
+        _reset_parametric(blend)
+        mode = 0
+        combine &= ~(COMBINE_INVERT_ALL | COMBINE_INCLUSIVE | COMBINE_INVERT_DRAWN)
+    elif combine & (COMBINE_INVERT_ALL | COMBINE_INCLUSIVE):
+        raise MaskError("unsupported_combine", f"'{operation}' combines its mask channels in a mode (inverted or "
+                        "inclusive) that this tool does not edit", hint="Pass replace=true to start the module's "
+                        "mask over.")
+    if mode & MASK_RASTER:
+        raise MaskError("unsupported_combine", f"'{operation}' uses a raster mask; remove it in darktable first")
+
+    blendif = _u32(blend, _OFF_BLENDIF)
+    cancelling = (blendif >> 16) & ~blendif & (0x3377 if cst == CS_LAB else 0x77FF) & ~(1 << spec.index)
+    if cancelling:
+        raise MaskError("unsupported_combine", f"'{operation}' has a parametric channel set to select nothing",
+                        hint="Pass replace=true to start the module's mask over.")
+
+    if spec.circular:
+        points, complement, cut = _circular_points(low_v, high_v, soft_v, spec.to_param)
+        if cut:
+            warnings.append("the soft edge was shortened where the range meets the end of the module's hue scale")
+        params = points
+    else:
+        params, complement = [spec.to_param(p) for p in _linear_points(low_v, high_v, soft_v)], False
+    bit = 1 << spec.index
+    polarity = 1 << (spec.index + 16)
+    blendif |= bit
+    inverted = complement != bool(invert)
+    blendif = (blendif | polarity) if inverted else (blendif & ~polarity)
+    if spec.circular:
+        grey = _jzazbz_hue((0.5, 0.5, 0.5))
+        weight = _trapezoid_weight(params, grey)
+        if (1.0 - weight if inverted else weight) > 0.01:
+            warnings.append(f"neutral greys have no real hue (they read as about {_scene_hue_degrees(grey):.0f} "
+                            "degrees) and are selected by this range too; add a chroma mask "
+                            "(channel='chroma', low=10, high=100) to leave them out")
+    struct.pack_into("<I", blend, _OFF_BLENDIF, blendif)
+    struct.pack_into("<4f", blend, _OFF_BLENDIF_PARAMS + 16 * spec.index, *params)
+    struct.pack_into("<f", blend, _OFF_BOOST + 4 * spec.index, spec.boost)
+    struct.pack_into("<I", blend, _OFF_MASK_MODE, mode | MASK_ENABLED | MASK_PARAMETRIC)
+    struct.pack_into("<I", blend, _OFF_MASK_COMBINE, combine)
+
+    attributes = _entry_attributes(item)
+    attributes["blendop_params"] = encode_blob(bytes(blend))
+    num = sidecar.append_history(attributes, forms)
+    if not item.enabled:
+        warnings.append(f"'{operation}' is switched off, so the mask has no visible effect yet")
+    description = describe_blend(blend)
+    return {"module": operation, "history_item": num, "channel": channel_name, "low": low_v, "high": high_v,
+            "soft": soft_v, "invert": bool(invert), "mask": _mask_mode_name(_u32(blend, _OFF_MASK_MODE)),
+            "blend_colorspace": COLORSPACE_NAMES[cst], "parametric": description["parametric"],
+            "warnings": warnings}
+
+
+def describe_blend(blend: bytes | bytearray) -> dict[str, Any]:
+    """Opacity, blend mode and active parametric channels of a blend blob, in friendly units."""
+    mode = _u32(blend, _OFF_MASK_MODE)
+    cst = struct.unpack_from("<i", blend, _OFF_CST)[0]
+    value = _u32(blend, _OFF_BLEND_MODE)
+    name = _BLEND_NAMES.get(value & ~BLEND_REVERSE & 0xFF, f"other(0x{value & 0xFF:02x})")
+    info: dict[str, Any] = {"opacity": round(_f32(blend, _OFF_OPACITY), 2), "blend_mode": name,
+                            "mask_mode": _mask_mode_name(mode),
+                            "blend_colorspace": COLORSPACE_NAMES.get(cst, "none")}
+    if value & BLEND_REVERSE:
+        info["blend_reversed"] = True
+    for key, offset, scale in (("mask_feather", _OFF_FEATHER, 1.0), ("mask_blur", _OFF_BLUR, 1.0),
+                               ("mask_contrast", _OFF_CONTRAST, 100.0), ("mask_brightness", _OFF_BRIGHTNESS, 100.0)):
+        if mode & (MASK_DRAWN | MASK_PARAMETRIC) and abs(_f32(blend, offset)) > 1e-6:
+            info[key] = round(_f32(blend, offset) * scale, 2)
+    parametric: list[dict[str, Any]] = []
+    if mode & MASK_PARAMETRIC and cst in COLORSPACE_NAMES:
+        blendif = _u32(blend, _OFF_BLENDIF)
+        for index in range(16):
+            if not blendif & (1 << index):
+                continue
+            params = struct.unpack_from("<4f", blend, _OFF_BLENDIF_PARAMS + 16 * index)
+            inverted = bool(blendif & (1 << (index + 16)))
+            entry: dict[str, Any] = {}
+            spec = _friendly_channel(index, cst, _f32(blend, _OFF_BOOST + 4 * index))
+            if spec is None:
+                entry.update(channel=f"channel {index} (not editable here)", invert=inverted,
+                             raw_range=[round(p, 4) for p in params])
+            elif spec.circular:
+                # a hue range is reported as the colours it selects (low > high wraps through red/0)
+                a, b, c, d = (spec.from_param(p) for p in params)
+                soft = (((b - a) % 360.0) + ((d - c) % 360.0)) / 2.0
+                low, high = (d, a) if inverted else (b, c)
+                entry.update(channel=spec.name, low=round(low, 1), high=round(high, 1), soft=round(soft, 1))
+            else:
+                low, high = spec.from_param(params[1]), spec.from_param(params[2])
+                fade_in, fade_out = spec.from_param(params[0]), spec.from_param(params[3])
+                # an open end (range reaching 0 or 100) has no ramp to measure
+                ramps = ([low - fade_in] if params[1] > 0.0 else []) + ([fade_out - high] if params[2] < 1.0 else [])
+                soft = sum(ramps) / len(ramps) if ramps else 0.0
+                entry.update(channel=spec.name, low=round(low, 1), high=round(high, 1), soft=round(soft, 1),
+                             invert=inverted)
+            parametric.append(entry)
+    return {"active": mode != 0, "blend": info, "parametric": parametric}
+
+
+def _friendly_channel(index: int, cst: int, boost: float) -> _Channel | None:
+    for name in parametric_channels_for(cst):
+        spec = _channel(name, cst)
+        if spec.index == index and abs(boost - spec.boost) < 1e-3:
+            return spec
+    return None
 

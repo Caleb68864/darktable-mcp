@@ -953,20 +953,26 @@ def add_mask(module: str, shapes: list[dict], invert: bool = False, replace: boo
 
 
 @mcp.tool()
-def clear_mask(module: str) -> dict[str, Any]:
-    """Remove the drawn mask from a module so it affects the whole photo again.
+def clear_mask(module: str, kind: str = "all") -> dict[str, Any]:
+    """Remove a module's mask so it affects the whole photo again.
 
-    Use module "retouch" to remove every retouch spot."""
+    `kind` "all" (default) removes the drawn mask and the parametric (luminance/hue/chroma) mask;
+    "drawn" or "parametric" removes just that one and keeps the other. Opacity and blend mode
+    (`set_blend`) are kept. Use module "retouch" to remove every retouch spot."""
     operation, error = _operation(module)
     if error:
         return error
-    return _sidecar_edit(lambda sidecar, _geometry: masks.clear_mask(sidecar, operation))
+    if kind not in ("all", "drawn", "parametric"):
+        return {"ok": False, "error": "bad_kind", "message": "kind must be 'all', 'drawn' or 'parametric'"}
+    return _sidecar_edit(lambda sidecar, _geometry: masks.clear_mask(sidecar, operation, kind=kind))
 
 
 @mcp.tool()
 def list_masks() -> dict[str, Any]:
-    """List the modules that carry drawn masks (and retouch spots) on the open photo, with each
-    shape's position in the same 0..1 preview coordinates `add_mask` uses."""
+    """List the modules on the open photo that carry masks, retouch spots or a changed opacity or
+    blend mode. For each: its drawn shapes (positions in the same 0..1 preview coordinates
+    `add_mask` uses), its `blend` settings (opacity, blend mode, mask mode, mask refinement) and
+    its `parametric` ranges (channel, low, high, soft; a hue range with low > high wraps)."""
     return _sidecar_edit(masks.list_masks, write=False)
 
 
@@ -993,6 +999,77 @@ def retouch(spots: list[dict], replace: bool = False) -> dict[str, Any]:
         return {"ok": False, "error": "bad_flag", "message": "replace must be a boolean"}
     return _sidecar_edit(lambda sidecar, geometry: masks.add_retouch(
         sidecar, spots, geometry, replace_existing=replace))
+
+
+@mcp.tool()
+def set_blend(module: str, opacity: float | None = None, blend_mode: str | None = None,
+              mask_feather: float | None = None, mask_blur: float | None = None,
+              mask_contrast: float | None = None, mask_brightness: float | None = None) -> dict[str, Any]:
+    """Change how strongly a module's effect is mixed into the photo, and how it is mixed.
+
+    Only the arguments you give change; everything else on the module stays as it is. The module
+    must already be part of the edit (set one of its controls first), as for `add_mask`.
+    - `opacity` 0-100 (%): 100 = full effect, 50 = half of it, 0 = none. Works with or without a
+      mask; a quick way to tone an effect down without changing its control (the mix is done in
+      linear light, so exposure +1 EV at 50% comes out near +0.6 EV). Opacity 100 with blend_mode
+      "normal" and no mask switches blending off again.
+    - `blend_mode`: "normal" (default), "multiply", "screen", "overlay", "softlight", "hardlight",
+      "lighten", "darken", "difference", "average", "addition", "subtract". Not every mode exists in
+      every module: in scene-referred RGB modules (exposure, color balance rgb, sigmoid, ...) only
+      normal, multiply, difference, average, addition and subtract are offered; an unavailable mode
+      is refused with the list of valid ones. Look at `get_preview` afterwards: modes other than
+      "normal" can change the result drastically.
+    - Mask refinement, only for a module that has a mask (`add_mask` / `add_parametric_mask`):
+      `mask_feather` 0-250 px (edge-aware softening that follows the photo's edges), `mask_blur`
+      0-100 px (plain blur of the mask, for a soft edge), `mask_contrast` -100..100 (positive makes
+      the mask edge harder, negative softer), `mask_brightness` -100..100 (positive grows the
+      masked area, negative shrinks it). Pixel sizes refer to the full-resolution photo.
+    Returns the module's resulting opacity, blend mode and mask settings.
+    """
+    operation, error = _operation(module)
+    if error:
+        return error
+    return _sidecar_edit(lambda sidecar, _geometry: masks.set_blend(
+        sidecar, operation, opacity=opacity, blend_mode=blend_mode, mask_feather=mask_feather,
+        mask_blur=mask_blur, mask_contrast=mask_contrast, mask_brightness=mask_brightness))
+
+
+@mcp.tool()
+def add_parametric_mask(module: str, channel: str, low: float, high: float, soft: float | None = None,
+                        invert: bool = False, replace: bool = False) -> dict[str, Any]:
+    """Limit a module to a range of tones or colours of the photo (a luminosity or colour mask).
+
+    The mask looks at the module's INPUT picture, so it follows the photo's own tones: "shadows
+    only" stays on the shadows wherever they are, with no shape to draw. `channel`:
+    - "luminance": brightness 0-100 as an sRGB image shows it (0 black, ~46 mid grey, 100 white;
+      anything brighter than white counts as 100). Shadows: low=0, high=30. Highlights: low=70,
+      high=100. Midtones: low=35, high=65.
+    - "hue": colour-wheel angle 0-360 (0 red, 30 orange/skin, 60 yellow, 120 green, 180 cyan,
+      240 blue, 300 magenta). `low` > `high` wraps through red: low=330, high=30 is "the reds".
+      Accurate to about 3 degrees for ordinary photographic colours, up to 10 for fully
+      saturated ones. Neutral greys have no hue and are selected by ranges that contain cyan
+      (~183); combine with a chroma mask (see below) to leave them out.
+    - "chroma": colour strength 0-100 (0 neutral grey; ~40 a muted colour; 70+ very saturated).
+    `low`..`high` is the fully selected range; `soft` is the width of the fade on each side
+    (same units; defaults 10 for luminance and chroma, 15 for hue) so edges do not show.
+    `invert=true` selects everything except the range. hue and chroma need a module that blends in
+    scene-referred RGB (exposure, color balance rgb, sigmoid, filmic, ...); luminance also works in
+    display RGB and Lab modules. Not for modules that work on raw data.
+    Each call sets one channel; calls with different channels combine (hue AND chroma: only
+    saturated greens), and the same channel again replaces its range. A drawn mask on the module
+    is kept and combined: the module then affects only pixels inside the shapes AND in the range.
+    `replace=true` first discards all of the module's existing masks, drawn and parametric.
+    Examples: darken only the sky's bright part: exposure -0.7, then
+    add_parametric_mask("exposure", "luminance", 60, 100). Cool the shadows: set a colour
+    control, then luminance 0..35. Always `get_preview` afterwards; `list_masks` shows the range.
+    """
+    operation, error = _operation(module)
+    if error:
+        return error
+    if not isinstance(invert, bool) or not isinstance(replace, bool):
+        return {"ok": False, "error": "bad_flag", "message": "invert and replace must be booleans"}
+    return _sidecar_edit(lambda sidecar, _geometry: masks.add_parametric_mask(
+        sidecar, operation, channel, low, high, soft, invert=invert, replace_existing=replace))
 
 
 @mcp.tool()
