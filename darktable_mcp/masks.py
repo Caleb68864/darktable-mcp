@@ -321,14 +321,29 @@ def _number(spec: dict[str, Any], key: str, default: float | None = None,
     return float(value)
 
 
-SHAPE_TYPES = ("circle", "ellipse", "polygon", "gradient")
+SHAPE_TYPES = ("circle", "ellipse", "polygon", "gradient", "brush")
 _SHAPE_KEYS = {
     "circle": {"x", "y", "radius"},
     "ellipse": {"x", "y", "radius_x", "radius_y", "rotation"},
     "polygon": {"points", "smooth"},
     "gradient": {"x", "y", "rotation", "softness"},
+    "brush": {"points", "width", "hardness", "smooth"},
 }
 _COMMON_KEYS = {"type", "feather", "opacity", "combine"}
+_BRUSH_POINT = struct.Struct("<10fi")   # dt_masks_point_brush_t: corner, ctrl1, ctrl2, border[2], density, hardness, state
+_PATH_POINT = struct.Struct("<8fi")     # dt_masks_point_path_t: corner, ctrl1, ctrl2, border[2], state
+
+
+def _display_points(spec: dict[str, Any], kind: str, least: int) -> list[tuple[float, float]]:
+    points = spec.get("points")
+    if not isinstance(points, list) or not least <= len(points) <= 200:
+        raise MaskError("bad_shape", f"a {kind} needs 'points': a list of {least} to 200 [x, y] pairs")
+    out = []
+    for point in points:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise MaskError("bad_shape", f"each {kind} point must be an [x, y] pair")
+        out.append((_number({"x": point[0]}, "x"), _number({"y": point[1]}, "y")))
+    return out
 
 
 def build_shape(spec: Any, geometry: Geometry, extra_keys: frozenset[str] = frozenset()
@@ -340,24 +355,44 @@ def build_shape(spec: Any, geometry: Geometry, extra_keys: frozenset[str] = froz
     kind = spec.get("type", "circle")
     if kind not in SHAPE_TYPES:
         raise MaskError("bad_shape", f"shape type must be one of {list(SHAPE_TYPES)}")
-    unknown = set(spec) - _SHAPE_KEYS[kind] - _COMMON_KEYS - extra_keys
+    allowed = _SHAPE_KEYS[kind] | (_COMMON_KEYS - ({"feather"} if kind == "brush" else set()))
+    unknown = set(spec) - allowed - extra_keys
     if unknown:
         raise MaskError("bad_shape", f"unknown keys for a {kind}: {sorted(unknown)}",
-                        hint=f"A {kind} takes {sorted(_SHAPE_KEYS[kind] | _COMMON_KEYS)}.")
+                        hint=f"A {kind} takes {sorted(allowed)}."
+                        + (" Its soft edge is set with 'hardness', not 'feather'." if kind == "brush" else ""))
+    if kind == "brush":
+        # A stroke: an open line through the points, `width` wide. darktable stores half the width
+        # per node (a fraction of the photo's short side, like a radius) and the share of it that
+        # is fully covered (`hardness`); the rest fades out.
+        corners = [geometry.to_mask(x, y) for x, y in _display_points(spec, "brush", 2)]
+        half = geometry.length_to_mask(_number(spec, "width", 0.04, 0.002, 1.0)) / 2
+        hardness = _number(spec, "hardness", 0.6, 0.05, 1.0)
+        smooth = spec.get("smooth", True)
+        if not isinstance(smooth, bool):
+            raise MaskError("bad_shape", "'smooth' must be true or false")
+        packed = b""
+        last = len(corners) - 1
+        for index, (px, py) in enumerate(corners):
+            if smooth:
+                # _brush_init_ctrl_points: Catmull-Rom as Bezier, the ends mirrored about the end node.
+                ax, ay = corners[index - 1] if index else (2 * px - corners[1][0], 2 * py - corners[1][1])
+                bx, by = corners[index + 1] if index < last else (2 * px - corners[last - 1][0],
+                                                                  2 * py - corners[last - 1][1])
+                packed += _BRUSH_POINT.pack(px, py, px + (ax - bx) / 6, py + (ay - by) / 6,
+                                            px + (bx - ax) / 6, py + (by - ay) / 6,
+                                            half, half, 1.0, hardness, STATE_NORMAL)
+            else:
+                packed += _BRUSH_POINT.pack(px, py, px, py, px, py, half, half, 1.0, hardness, STATE_USER)
+        return TYPE_BRUSH, packed, len(corners)
     feather = geometry.length_to_mask(_number(spec, "feather", 0.02, 0.0, 1.0))
 
     if kind == "polygon":
-        points = spec.get("points")
-        if not isinstance(points, list) or not 3 <= len(points) <= 200:
-            raise MaskError("bad_shape", "a polygon needs 'points': a list of 3 to 200 [x, y] pairs")
+        points = _display_points(spec, "polygon", 3)
         smooth = spec.get("smooth", False)
         if not isinstance(smooth, bool):
             raise MaskError("bad_shape", "'smooth' must be true or false")
-        corners = []
-        for point in points:
-            if not isinstance(point, (list, tuple)) or len(point) != 2:
-                raise MaskError("bad_shape", "each polygon point must be an [x, y] pair")
-            corners.append(geometry.to_mask(_number({"x": point[0]}, "x"), _number({"y": point[1]}, "y")))
+        corners = [geometry.to_mask(x, y) for x, y in points]
         packed = b""
         for index, (px, py) in enumerate(corners):
             if smooth:
@@ -419,7 +454,7 @@ def _angle_to_display(mask_degrees: float, geometry: Geometry) -> float:
     return math.degrees(math.atan2(dy, dx))
 
 
-def describe_form(form: Form, geometry: Geometry | None) -> dict[str, Any]:
+def describe_form(form: Form, geometry: Geometry | None, digits: int = 4) -> dict[str, Any]:
     """A readable summary of a stored shape, in displayed-photo fractions when possible.
 
     Everything reported is the exact inverse of what `build_shape` accepts, so
@@ -431,35 +466,46 @@ def describe_form(form: Form, geometry: Geometry | None) -> dict[str, Any]:
     info: dict[str, Any] = {"id": form.id, "name": form.name, "type": form.kind}
     if geometry is None or form.is_group:
         return info
+
+    def size(mask_length: float) -> float:
+        return round(geometry.length_to_display(mask_length), digits)
+
+    def place(px: float, py: float) -> list[float]:
+        return [round(v, digits) for v in geometry.to_display(px, py)]
+
     try:
         if form.type & TYPE_CIRCLE:
-            cx, cy, radius, _border = struct.unpack_from("<4f", form.points)
-            info["radius"] = round(geometry.length_to_display(radius), 4)
+            cx, cy, radius, border = struct.unpack_from("<4f", form.points)
+            info["radius"], info["feather"] = size(radius), size(border)
         elif form.type & TYPE_ELLIPSE:
-            cx, cy, radius_x, radius_y, rotation = struct.unpack_from("<5f", form.points)
-            info["radius_x"] = round(geometry.length_to_display(radius_x), 4)
-            info["radius_y"] = round(geometry.length_to_display(radius_y), 4)
-            turn = round(math.fmod(_angle_to_display(rotation, geometry), 180.0), 2)
+            cx, cy, radius_x, radius_y, rotation, border = struct.unpack_from("<6f", form.points)
+            info["radius_x"], info["radius_y"], info["feather"] = size(radius_x), size(radius_y), size(border)
+            turn = round(math.fmod(_angle_to_display(rotation, geometry), 180.0), max(digits - 2, 2))
             info["rotation"] = turn - 180.0 if turn > 90.0 else turn + 180.0 if turn <= -90.0 else turn
         elif form.type & TYPE_GRADIENT:
             cx, cy, rotation, softness = struct.unpack_from("<4f", form.points)
-            info["rotation"] = round(_angle_to_display(90.0 - rotation, geometry), 2) % 360.0
-            info["softness"] = round(softness, 4)
+            info["rotation"] = round(_angle_to_display(90.0 - rotation, geometry), max(digits - 2, 2)) % 360.0
+            info["softness"] = round(softness, digits)
         elif form.type & TYPE_PATH:
-            nodes = [struct.unpack_from("<2f", form.points, 36 * i) for i in range(form.count)]
-            info["points"] = [[round(v, 4) for v in geometry.to_display(px, py)] for px, py in nodes]
-            info["smooth"] = all(struct.unpack_from("<i", form.points, 36 * i + 32)[0] & STATE_NORMAL
-                                 for i in range(form.count))
+            nodes = [_PATH_POINT.unpack_from(form.points, _PATH_POINT.size * i) for i in range(form.count)]
+            info["points"] = [place(node[0], node[1]) for node in nodes]
+            info["smooth"] = all(node[8] & STATE_NORMAL for node in nodes)
+            info["feather"] = size(nodes[0][6])
+            cx = cy = None
+        elif form.type & TYPE_BRUSH:
+            nodes = [_BRUSH_POINT.unpack_from(form.points, _BRUSH_POINT.size * i) for i in range(form.count)]
+            info["points"] = [place(node[0], node[1]) for node in nodes]
+            info["width"] = size(2 * nodes[0][6])
+            info["hardness"] = round(nodes[0][9], digits)
+            info["smooth"] = all(node[10] & STATE_NORMAL for node in nodes)
             cx = cy = None
         else:
             return info
         if cx is not None:
-            x, y = geometry.to_display(cx, cy)
-            info["x"], info["y"] = round(x, 4), round(y, 4)
+            info["x"], info["y"] = place(cx, cy)
         if form.type & TYPE_CLONE:
-            sx, sy = geometry.to_display(*struct.unpack("<2f", form.source[:8]))
-            info["source_x"], info["source_y"] = round(sx, 4), round(sy, 4)
-    except struct.error:
+            info["source_x"], info["source_y"] = place(*struct.unpack("<2f", form.source[:8]))
+    except (struct.error, IndexError):
         pass
     return info
 
@@ -822,6 +868,159 @@ def _combine_state(spec: dict[str, Any], first: bool) -> int:
     return state if first else state | COMBINE_STATES[combine]
 
 
+def _combine_name(state: int, first: bool) -> str:
+    if not first:
+        for name, bit in COMBINE_STATES.items():
+            if state & bit:
+                return name
+    return "union"
+
+
+_EDIT_KEYS = {"circle": ("x", "y", "radius"), "ellipse": ("x", "y", "radius_x", "radius_y", "rotation"),
+              "polygon": ("points", "smooth"), "gradient": ("x", "y", "rotation", "softness"),
+              "brush": ("points", "width", "hardness", "smooth")}
+_SIZE_KEYS = ("radius", "radius_x", "radius_y", "width")
+
+
+def _pair(value: Any, name: str, low: float, high: float) -> tuple[float, float]:
+    if (not isinstance(value, (list, tuple)) or len(value) != 2
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                   or not low <= v <= high for v in value)):
+        raise MaskError("bad_change", f"'{name}' must be [x, y] with values from {low:g} to {high:g}")
+    return float(value[0]), float(value[1])
+
+
+def edit_mask(sidecar: Sidecar, operation: str, shape_id: Any, geometry: Geometry, changes: Any = None,
+              move: Any = None, scale: Any = None, remove: bool = False, instance: int = 0) -> dict[str, Any]:
+    """Change or remove ONE shape of a module's drawn mask (or one retouch spot), keeping the rest.
+
+    The shape is read back as `list_masks` reports it, `move` ([dx, dy], display fractions) and
+    `scale` (a factor on its size, about its centre) are applied, then the keys in `changes`
+    replace the corresponding values, and the shape is rebuilt in place under the same id.
+    """
+    if isinstance(shape_id, bool) or not isinstance(shape_id, int):
+        raise MaskError("bad_shape_id", "shape_id must be an integer id from list_masks")
+    item = sidecar.latest(operation, instance)
+    if item is None:
+        raise MaskError("module_not_in_history", f"'{operation}' has no entry in this photo's edit history")
+    blend = _require_blend(item)
+    forms = sidecar.forms()
+    group = _find(forms, struct.unpack_from("<i", blend, _OFF_MASK_ID)[0])
+    if group is None or not group.is_group:
+        raise MaskError("no_mask", f"'{operation}' has no drawn mask" if operation != "retouch"
+                        else "this photo has no retouch spots")
+    members = group.members()
+    index = next((i for i, member in enumerate(members) if member[0] == shape_id), None)
+    form = _find(forms, shape_id)
+    if index is None or form is None:
+        raise MaskError("unknown_shape", f"'{operation}' has no shape with id {shape_id}",
+                        hint=f"Its shapes: {[member[0] for member in members]} (see list_masks).")
+    retouch = operation == "retouch"
+    attributes = _entry_attributes(item)
+    shared = any(other.is_group and other.id != group.id and shape_id in {m[0] for m in other.members()}
+                 for other in forms)
+
+    if remove:
+        if changes or move is not None or scale is not None:
+            raise MaskError("bad_change", "remove=true takes no changes, move or scale")
+        del members[index]
+        if not shared:
+            forms = [f for f in forms if f.id != shape_id]
+        if retouch:
+            rows, tail = _retouch_unpack(item)
+            attributes["params"] = encode_blob(_retouch_pack([row for row in rows if row[0] != shape_id], tail))
+        if members:
+            if not retouch and index == 0:   # the new first shape starts the mask: no operator
+                first = members[0]
+                members[0] = (first[0], first[1], STATE_USE | STATE_SHOW, first[3])
+            group.points = b"".join(_group_entry(*member) for member in members)
+            group.count = len(members)
+        else:
+            forms = [f for f in forms if f.id != group.id]
+            struct.pack_into("<i", blend, _OFF_MASK_ID, 0)
+            if not retouch:
+                mode = struct.unpack_from("<I", blend, _OFF_MASK_MODE)[0] & ~MASK_DRAWN
+                struct.pack_into("<I", blend, _OFF_MASK_MODE, mode)
+                _collapse_uniform(blend)
+        attributes["blendop_params"] = encode_blob(bytes(blend))
+        num = sidecar.append_history(attributes, forms)
+        return {"module": operation, "history_item": num, "removed": shape_id, "shapes_in_mask": len(members),
+                "warnings": []}
+
+    if geometry.rotation is not None and sidecar.runs_before_rotation(operation):
+        raise MaskError("mask_before_rotation", f"'{operation}' runs before the photo is rotated, so its "
+                        "shapes cannot be placed exactly",
+                        hint="Remove the rotation (straighten(0)), edit the mask, then straighten again.")
+    kind = form.kind
+    if kind not in _EDIT_KEYS:
+        raise MaskError("unsupported_shape", f"shape {shape_id} is a {kind}, which cannot be edited here")
+    current = describe_form(form, geometry, digits=9)
+    spec: dict[str, Any] = {"type": kind}
+    for key in _EDIT_KEYS[kind] + ("feather", "source_x", "source_y"):
+        if key in current:
+            spec[key] = current[key]
+    spec["opacity"] = members[index][3]
+    if not retouch:
+        spec["combine"] = _combine_name(members[index][2], index == 0)
+    if changes is None:
+        changes = {}
+    if not isinstance(changes, dict):
+        raise MaskError("bad_change", "changes must be an object such as {\"radius\": 0.12}")
+    if changes.get("type", kind) != kind:
+        raise MaskError("bad_change", f"a {kind} cannot be turned into a {changes['type']}; remove it and "
+                        "add the new shape")
+    if not changes and move is None and scale is None:
+        raise MaskError("bad_change", "nothing to change: give changes, move, scale or remove=true")
+
+    if move is not None:
+        dx, dy = _pair(move, "move", -1.0, 1.0)
+        if "points" in spec:
+            spec["points"] = [[x + dx, y + dy] for x, y in spec["points"]]
+        else:
+            spec["x"], spec["y"] = spec["x"] + dx, spec["y"] + dy
+        if "source_x" in spec:   # a heal/clone spot keeps sampling from the same offset
+            spec["source_x"], spec["source_y"] = spec["source_x"] + dx, spec["source_y"] + dy
+    if scale is not None:
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not 0.05 <= scale <= 20:
+            raise MaskError("bad_change", "scale must be a number from 0.05 to 20 (1 = unchanged)")
+        if kind == "gradient":
+            raise MaskError("bad_change", "a gradient has no size; change its 'softness' instead")
+        for key in _SIZE_KEYS:
+            if key in spec:
+                spec[key] = spec[key] * scale
+        if "points" in spec:
+            # About the centre, in screen proportions (x and y fractions are of different lengths).
+            cx = sum(p[0] for p in spec["points"]) / len(spec["points"])
+            cy = sum(p[1] for p in spec["points"]) / len(spec["points"])
+            spec["points"] = [[cx + (x - cx) * scale, cy + (y - cy) * scale] for x, y in spec["points"]]
+    spec.update(changes)
+
+    for key in ("x", "y", "source_x", "source_y"):
+        if key in spec and isinstance(spec[key], float) and -1e-6 < spec[key] < 0:
+            spec[key] = 0.0
+    try:
+        mask_type, points, count = build_shape(spec, geometry, frozenset({"source_x", "source_y"})
+                                               if form.type & TYPE_CLONE else frozenset())
+    except MaskError as exc:
+        raise MaskError(exc.code, f"the edited shape is not valid: {exc}",
+                        hint=exc.hint or "After the change every coordinate must stay inside the photo (0..1).")
+    form.points, form.count = points, count
+    if form.type & TYPE_CLONE:
+        form.source = struct.pack("<2f", *geometry.to_mask(_number(spec, "source_x"), _number(spec, "source_y")))
+    opacity = _number(spec, "opacity", 1.0, 0.0, 1.0)
+    state = STATE_USE | STATE_SHOW if retouch else _combine_state(spec, index == 0)
+    members[index] = (shape_id, members[index][1], state, opacity)
+    group.points = b"".join(_group_entry(*member) for member in members)
+    num = sidecar.append_history(attributes, forms)
+    described = describe_form(form, geometry)
+    described["opacity"] = round(opacity, 3)
+    warnings = list(geometry.warnings)
+    if shared:
+        warnings.append("this shape is also used by another module's mask, which changed with it")
+    return {"module": operation, "history_item": num, "shape": described, "shapes_in_mask": len(members),
+            "warnings": warnings}
+
+
 def add_mask(sidecar: Sidecar, operation: str, shapes: list[Any], geometry: Geometry,
              invert: bool = False, replace_existing: bool = False, instance: int = 0) -> dict[str, Any]:
     """Limit `operation` to the given drawn shapes by appending a history entry."""
@@ -948,8 +1147,14 @@ def list_masks(sidecar: Sidecar, geometry: Geometry | None) -> dict[str, Any]:
         blending = describe_blend(blend)
         if group is None and not blending["active"] and instance == 0:
             continue  # (an extra instance is always listed, so its number can be found)
-        shapes = [describe_form(by_id[member[0]], geometry) for member in group.members()
-                  if member[0] in by_id] if group is not None else []
+        shapes = []
+        for index, member in enumerate(group.members() if group is not None else []):
+            if member[0] in by_id:
+                shape = describe_form(by_id[member[0]], geometry)
+                shape["opacity"] = round(member[3], 3)
+                if operation != "retouch":
+                    shape["combine"] = _combine_name(member[2], index == 0)
+                shapes.append(shape)
         entry = {"module": operation, "instance": instance, "enabled": item.enabled,
                  "inverted": bool(struct.unpack_from("<I", blend, _OFF_MASK_COMBINE)[0]
                                   & COMBINE_INVERT_DRAWN) and group is not None,
@@ -1007,8 +1212,8 @@ def _spot_source(spec: dict[str, Any], geometry: Geometry) -> tuple[tuple[float,
     """Where a clone/heal spot samples from, in display fractions; (point, was_defaulted)."""
     if "source_x" in spec or "source_y" in spec:
         return (_number(spec, "source_x"), _number(spec, "source_y")), False
-    if spec.get("type", "circle") == "polygon":
-        raise MaskError("bad_shape", "a polygon heal/clone spot needs source_x and source_y "
+    if spec.get("type", "circle") in ("polygon", "brush"):
+        raise MaskError("bad_shape", f"a {spec['type']} heal/clone spot needs source_x and source_y "
                         "(where its first point samples from)")
     reach = spec.get("radius", spec.get("radius_x", 0.02))
     reach = float(reach) if isinstance(reach, (int, float)) and not isinstance(reach, bool) else 0.02
@@ -1050,7 +1255,7 @@ def add_retouch(sidecar: Sidecar, spots: list[Any], geometry: Geometry,
         if mode not in RETOUCH_ALGORITHMS:
             raise MaskError("bad_shape", f"spot 'mode' must be one of {sorted(RETOUCH_ALGORITHMS)}")
         if spec.get("type", "circle") == "gradient":
-            raise MaskError("bad_shape", "a retouch spot must be a circle, ellipse or polygon")
+            raise MaskError("bad_shape", "a retouch spot must be a circle, ellipse, polygon or brush")
         mask_type, points, count = build_shape(spec, geometry, _SPOT_KEYS)
         report: dict[str, Any] = {"mode": mode}
         source = b"\0" * 8

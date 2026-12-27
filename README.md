@@ -58,7 +58,7 @@ checking its own `get_preview` along the way.
   from the live pipeline, so Claude has a rich palette of looks to reach for.
 - **Full library organizing.** Star ratings, color labels, keyword tags, metadata
   (title/creator/…), read-only EXIF, and GPS geotagging.
-- **Local edits.** Drawn masks (circle, ellipse, polygon — straight or smooth — and gradient)
+- **Local edits.** Drawn masks (circle, ellipse, polygon — straight or smooth — gradient and brush stroke)
   restrict any module to part of the photo, and a module can be given extra instances, each with its
   own mask: brighten a face *and* darken a sky with two exposure instances. `retouch` heals or clones
   away blemishes and dust spots.
@@ -235,7 +235,7 @@ right controls.
 
 ## Tools reference
 
-The server exposes **67 tools**. All editing/organizing tools act on the photo currently open in
+The server exposes **68 tools**. All editing/organizing tools act on the photo currently open in
 the darkroom by default; those noted below accept `all_selected=true` to act on the entire
 lighttable selection instead.
 
@@ -303,9 +303,10 @@ accounted for. To place shapes accurately: `get_preview(grid=true)`, zoom into s
 | `add_mask` | `module`, `shapes`, `invert=false`, `replace=false`, `instance=0` | Limit a module (e.g. `exposure`, `color_balance`) to drawn shapes: `circle`, `ellipse`, `polygon` (`"smooth": true` makes it a closed curve through the points, like darktable's path tool) or `gradient`, each with optional `feather`, `opacity` and `combine`. The module must already be part of the edit. `instance` picks an extra instance of the module (see `add_module_instance`). |
 | `add_module_instance` | `module`, `name=""`, `settings=null` | Add a second (third, …) instance of a module that is already in the edit, so one module can do two local jobs. It starts as a copy of the first instance, switched on, with no mask and opacity 100, and returns its `instance` number (1, 2, …), which every mask and blend tool and `set_control` take as `instance=`. `settings` overrides parameters of the copy: for `exposure`, `{"exposure": EV, "black": level}`. Not for modules darktable runs once (white balance, colour profiles, crop, orientation, …), modules without blending, or `retouch`. At most 9 instance numbers per module. |
 | `remove_module_instance` | `module`, `instance` | Switch an extra instance off (history cannot be deleted through the sidecar, so it stays, disabled, and keeps its number). |
+| `edit_mask` | `module`, `shape_id`, `changes=None`, `move=None`, `scale=None`, `remove=false`, `instance=0` | Adjust or remove one shape of a mask (or one retouch spot) in place: shift it with `move`, resize with `scale`, set any of its keys with `changes`, or delete it. Ids come from `list_masks`. |
 | `clear_mask` | `module`, `kind="all"`, `instance=0` | Remove a module's mask: `kind` `all` (default), `drawn` or `parametric`. `clear_mask("retouch")` removes every retouch spot. |
 | `list_masks` | — | List modules that carry masks, retouch spots or a changed opacity/blend mode, and every extra instance (with its `instance` number and `name`): shape positions (a polygon reports `smooth`), blend settings and tone/colour ranges. |
-| `retouch` | `spots`, `replace=false` | Remove blemishes, dust and distractions: each spot is a circle/ellipse/polygon with `mode` `heal` (default), `clone`, `blur` or `fill`, and an optional `source_x`/`source_y`. |
+| `retouch` | `spots`, `replace=false` | Remove blemishes, dust and distractions: each spot is a circle/ellipse/polygon/brush with `mode` `heal` (default), `clone`, `blur` or `fill`, and an optional `source_x`/`source_y`. |
 | `set_blend` | `module`, `opacity`, `blend_mode`, `mask_feather`, `mask_blur`, `mask_contrast`, `mask_brightness`, `instance=0` | Change how a module is mixed in: opacity 0-100 %, a blend mode (`normal`, `multiply`, `screen`, `overlay`, `softlight`, `hardlight`, `lighten`, `darken`, `difference`, `average`, `addition`, `subtract`; scene-referred modules offer only `normal`, `multiply`, `difference`, `average`, `addition`, `subtract`), and, for a module with a mask, feather/blur/contrast/brightness of the mask edge. Only the arguments given change. |
 | `add_parametric_mask` | `module`, `channel`, `low`, `high`, `soft`, `invert=false`, `replace=false`, `instance=0` | Limit a module to a tone or colour range of its own input: `channel` `luminance` (0-100), `hue` (colour wheel 0-360, `low` > `high` wraps through red) or `chroma` (0-100; hue and chroma for scene-referred RGB modules). Combines with a drawn mask (both must apply) and with other channels. |
 
