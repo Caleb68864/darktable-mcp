@@ -210,6 +210,25 @@ local CONTROLS = {
   brilliance_shadows    = "iop/colorbalancergb/brilliance/shadows",
   brilliance_midtones   = "iop/colorbalancergb/brilliance/mid-tones",
   brilliance_highlights = "iop/colorbalancergb/brilliance/highlights",
+  -- tone equalizer: nine exposure bands (mask exposure -8 .. 0 EV), then its mask settings
+  tone_blacks           = "iop/toneequal/simple/-8 EV",
+  tone_deep_shadows     = "iop/toneequal/simple/-7 EV",
+  tone_shadows          = "iop/toneequal/simple/-6 EV",
+  tone_light_shadows    = "iop/toneequal/simple/-5 EV",
+  tone_midtones         = "iop/toneequal/simple/-4 EV",
+  tone_dark_highlights  = "iop/toneequal/simple/-3 EV",
+  tone_highlights       = "iop/toneequal/simple/-2 EV",
+  tone_whites           = "iop/toneequal/simple/-1 EV",
+  tone_speculars        = "iop/toneequal/simple/+0 EV",
+  tone_mask_exposure    = "iop/toneequal/mask exposure compensation",
+  tone_mask_contrast    = "iop/toneequal/mask contrast compensation",
+  tone_smoothing        = "iop/toneequal/smoothing diameter",
+  tone_feathering       = "iop/toneequal/edges refinement@<feathering",
+  -- color equalizer options (the per-hue sliders are driven by the color_equalizer tool)
+  color_white_level     = "iop/colorequal/white level",
+  color_hue_curve       = "iop/colorequal/hue curve",
+  color_threshold       = "iop/colorequal/saturation threshold",
+  color_contrast        = "iop/colorequal/contrast",
 }
 
 -- ---- internal helpers ----------------------------------------------------
@@ -433,6 +452,7 @@ local MODULES = {
   sigmoid = "sigmoid", filmic = "filmicrgb", exposure = "exposure",
   local_contrast = "bilat", sharpen = "sharpen", dehaze = "hazeremoval",
   vignette = "vignette", grain = "grain", agx = "agx",
+  tone_equalizer = "toneequal", color_equalizer = "colorequal",
 }
 local WHITE_BALANCE = { as_shot = "as shot", camera_reference = "camera reference" }
 
@@ -545,6 +565,138 @@ function dtmcp.apply_recipe(steps, reset)
   end
   dtmcp._wait_ready()
   return encode({ steps = results })
+end
+
+-- ---- tone equalizer and color equalizer ------------------------------------
+-- Both modules are heavy. A slider set that arrives within about a second of the module being switched
+-- on, or of the darkroom being re-entered (every get_preview does that), can be swallowed without a
+-- history entry even though the action reports the value; a set is idempotent, so the Python side
+-- calls these helpers twice, a little apart. The waiting has to happen on the Python side too:
+-- while a Lua call sleeps, darktable's own window does not redraw, and the tone equalizer's
+-- auto-adjust wands only work once its graph has been redrawn.
+
+-- Set `items` ({path=, value=} each) and return the values darktable applied, in order.
+local function set_group(items)
+  local applied = {}
+  for i, item in ipairs(items) do
+    local v = dt.gui.action(item.path, 0, "value", "set", item.value)
+    if type(v) ~= "number" or v ~= v then
+      return nil, "darktable did not accept " .. item.path
+    end
+    applied[i] = v
+  end
+  return applied
+end
+
+local TONE_EXPOSURE = CONTROLS.tone_mask_exposure
+local TONE_CONTRAST = CONTROLS.tone_mask_contrast
+
+-- Slider position 0..1 (the readback also carries flag bits +2/+4).
+local function slider_position(path)
+  local v = dt.gui.action(path, 0, "value", "", 0)
+  if type(v) ~= "number" or v ~= v then return nil end
+  return v % 2.0
+end
+
+-- Where the two mask sliders are, as slider positions 0..1.
+function dtmcp.tone_mask_state()
+  local err = ensure_darkroom()
+  if err then return encode({ error = err }) end
+  local exposure, contrast = slider_position(TONE_EXPOSURE), slider_position(TONE_CONTRAST)
+  if not (exposure and contrast) then
+    return encode({ error = "the tone equalizer's mask sliders could not be read", where = "tone_mask_state" })
+  end
+  return encode({ exposure_position = exposure, contrast_position = contrast })
+end
+
+-- First part of the mask fit: the auto-adjust wands need the module on, expanded on its "advanced"
+-- page, and on screen with its graph drawn. Expanding a module that is not in the module list's
+-- current group switches the group, but only once darktable's main loop gets a turn, so the caller
+-- runs these steps one call at a time with a pause between them. A module that is already expanded
+-- (it remembers that) is collapsed first so that expanding it really happens.
+local TONE_PREPARE_STEPS = {
+  enable = function() dt.gui.action("iop/toneequal", 0, "enable", "on", 1) end,
+  collapse = function() dt.gui.action("iop/toneequal", 0, "show", "off", 1) end,
+  expand = function() dt.gui.action("iop/toneequal", 0, "show", "on", 1) end,
+  page = function() dt.gui.action("iop/toneequal/page", 0, "advanced", "", 1) end,
+}
+
+function dtmcp.tone_mask_prepare(step)
+  local err = ensure_darkroom()
+  if err then return encode({ error = err }) end
+  local run = TONE_PREPARE_STEPS[step]
+  if not run then return encode({ error = "unknown step: " .. tostring(step), where = "tone_mask_prepare" }) end
+  if step == "enable" then dtmcp._wait_ready() end
+  run()
+  return encode({ prepared = step })
+end
+
+-- Press one auto-adjust wand ("exposure" or "contrast"). It does nothing while the mask is still being
+-- computed ("wait for the preview to finish recomputing"), so the caller presses again until the
+-- slider moves.
+function dtmcp.tone_mask_press(kind)
+  local err = ensure_darkroom()
+  if err then return encode({ error = err }) end
+  local path = (kind == "exposure" and TONE_EXPOSURE) or (kind == "contrast" and TONE_CONTRAST) or nil
+  if not path then return encode({ error = "unknown mask slider: " .. tostring(kind), where = "tone_mask_press" }) end
+  dt.gui.action(path, 0, "button", "on", 1)
+  return encode({ pressed = kind })
+end
+
+-- `spec` is "tone_blacks=0.1;tone_shadows=0.5;..." naming tone equalizer bands (EV, -2..2).
+function dtmcp.tone_equalizer(spec)
+  local err = ensure_darkroom()
+  if err then return encode({ error = err }) end
+  local items, names = {}, {}
+  for name, value in (spec or ""):gmatch("([%w_]+)=([^;]+)") do
+    local path = CONTROLS[name]
+    local number = tonumber(value)
+    if not (path and name:match("^tone_") and number) then
+      return encode({ error = "bad tone equalizer entry: " .. name .. "=" .. value, where = "tone_equalizer" })
+    end
+    items[#items + 1] = { path = path, value = number }
+    names[#names + 1] = name
+  end
+  if #items == 0 then return encode({ error = "no tone equalizer bands given", where = "tone_equalizer" }) end
+  dtmcp._wait_ready()
+  dt.gui.action("iop/toneequal", 0, "enable", "on", 1)
+  local applied, set_err = set_group(items)
+  if not applied then return encode({ error = set_err, where = "tone_equalizer" }) end
+  local bands = dtmcp._object()
+  for i, name in ipairs(names) do bands[name] = applied[i] end
+  return encode({ bands = bands })
+end
+
+-- Colour equalizer: one hue's saturation / brightness (stored multipliers, 1 = unchanged) and hue
+-- rotation (degrees). Pass "" for a channel that should stay as it is.
+local COLOR_HUES = {
+  red = true, orange = true, yellow = true, green = true,
+  cyan = true, blue = true, lavender = true, magenta = true,
+}
+
+function dtmcp.color_equalizer(hue, saturation, brightness, hue_shift)
+  local err = ensure_darkroom()
+  if err then return encode({ error = err }) end
+  if not COLOR_HUES[hue] then return encode({ error = "unknown hue: " .. tostring(hue), where = "color_equalizer" }) end
+  local items, channels = {}, {}
+  for _, channel in ipairs({
+    { "saturation", saturation }, { "brightness", brightness }, { "hue_shift", hue_shift },
+  }) do
+    local number = tonumber(channel[2])
+    if number then
+      local page = channel[1] == "hue_shift" and "hue" or channel[1]
+      items[#items + 1] = { path = "iop/colorequal/" .. page .. "/" .. hue, value = number }
+      channels[#channels + 1] = channel[1]
+    end
+  end
+  if #items == 0 then return encode({ error = "nothing to set", where = "color_equalizer" }) end
+  dtmcp._wait_ready()
+  dt.gui.action("iop/colorequal", 0, "enable", "on", 1)
+  local applied, set_err = set_group(items)
+  if not applied then return encode({ error = set_err, where = "color_equalizer" }) end
+  local out = dtmcp._object()
+  for i, channel in ipairs(channels) do out[channel] = applied[i] end
+  return encode({ hue = hue, applied = out })
 end
 
 function dtmcp.list_styles()

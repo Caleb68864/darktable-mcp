@@ -45,6 +45,9 @@ checking its own `get_preview` along the way.
 - **Crop and straighten.** `crop` takes a box (or an aspect ratio such as `4:5`) as fractions of the
   photo; `straighten` levels a tilted horizon and trims the empty corners. Both are previewed and
   verified, and existing masks stay on the same picture content.
+- **Tone and colour by range.** `tone_equalizer` lifts or darkens the shadows, midtones or highlights
+  (fitting darktable's brightness map first); `color_equalizer` changes the saturation, brightness or
+  hue of one colour (`green`, `skin`, `sky` ...).
 - **Semantic "looks."** One-word vibes like `moody`, `cinematic`, `golden`, `vivid`, or `faded`
   move several controls together for a coherent starting point, then Claude fine-tunes to taste.
 - **See-the-result preview.** `get_preview` renders the current edit to an actual image Claude can
@@ -232,7 +235,7 @@ right controls.
 
 ## Tools reference
 
-The server exposes **61 tools**. All editing/organizing tools act on the photo currently open in
+The server exposes **63 tools**. All editing/organizing tools act on the photo currently open in
 the darkroom by default; those noted below accept `all_selected=true` to act on the entire
 lighttable selection instead.
 
@@ -245,10 +248,12 @@ lighttable selection instead.
 | `adjust` | `control`, `direction`, `amount=3` | Nudge one control and watch it change live. `control`: any name from the controls table below (brightness/exposure, warmth, tint, contrast, saturation, vibrance, shadows, highlights, local_contrast, sharpen, dehaze, vignette, grain, chroma, …). `direction`: up/down. `amount`: 1 (tiny) – 10 (large). |
 | `reset_current` | — | Discard all edits on the current photo and start over. (Re-applies darktable's scene-referred defaults, incl. color calibration — not the camera's as-shot look.) |
 | `set_control` | `control`, `value` | Set an **exact** value in real units (e.g. `exposure` 1.2 EV, `shadows` 10). Returns the value darktable applied (real units; `clamped: true` if it was past the slider's limit). Prefer this over `adjust` for repeatable edits. |
-| `set_module` | `module`, `enabled` | Turn a module on/off: `denoise`, `color_calibration`, `shadows_highlights`, `color_balance`, `sigmoid`, `filmic`, `exposure`, `local_contrast`, `sharpen`, `dehaze`, `vignette`, `grain`, `agx`. |
+| `set_module` | `module`, `enabled` | Turn a module on/off: `denoise`, `color_calibration`, `shadows_highlights`, `color_balance`, `sigmoid`, `filmic`, `exposure`, `local_contrast`, `sharpen`, `dehaze`, `vignette`, `grain`, `agx`, `tone_equalizer`, `color_equalizer`. |
 | `set_white_balance` | `mode` | `as_shot` (the camera's WB) or `camera_reference` (D65). |
 | `crop` | `left`, `top`, `right`, `bottom`, `aspect=None` | Crop to a box given as fractions of the whole (uncropped) photo as displayed; `crop(0, 0, 1, 1)` removes the crop. `aspect` (`"3:2"`, `"4:5"`, `"1:1"`, `"16:9"`, `"original"`) picks the largest centred box of that shape inside the given box. Reports the final box, pixel size and aspect. |
 | `straighten` | `degrees`, `crop_to_fit=true` | Rotate by -10 to 10 degrees (positive = counter-clockwise on screen) to level a horizon; `crop_to_fit` trims the empty corners at the photo's own aspect ratio. `0` removes it. |
+| `tone_equalizer` | `shadows=0`, `midtones=0`, `highlights=0`, `auto_mask=true` | Lighten or darken the dark, middle or bright tones by EV (-2..2 each) with the tone equalizer; the three ranges fade into each other and every call sets all three. `auto_mask` first runs darktable's own auto-adjust of the module's brightness map (about 10 s) so the bands land on the photo's real tones. Refuses curves that would squeeze or swap tones. Raw and JPEG. |
+| `color_equalizer` | `hue`, `saturation=None`, `brightness=None`, `hue_shift=None` | Change one of eight hues (`red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `lavender`, `magenta`; `skin`, `sky`, `foliage`, `teal`, `purple` also work): saturation and brightness in percent (-100..100), hue_shift in degrees (-180..180). Raw and JPEG. |
 | `apply_recipe` | `recipe`, `reset=true` | Apply a named recipe (`night_lights`, `indoor_gym`) or a list of steps `{"control","value"}` / `{"module","enabled"}` / `{"white_balance"}`. Steps are spaced ~400 ms apart. |
 | `list_recipes` | — | Names of the built-in recipes. |
 
@@ -454,11 +459,51 @@ Friendly names you can ask Claude to `adjust`, and the darktable module/slider e
 | `brilliance_shadows` | `iop/colorbalancergb/brilliance/shadows` |
 | `brilliance_midtones` | `iop/colorbalancergb/brilliance/mid-tones` |
 | `brilliance_highlights` | `iop/colorbalancergb/brilliance/highlights` |
+| `tone_blacks` | `iop/toneequal/simple/-8 EV` |
+| `tone_deep_shadows` | `iop/toneequal/simple/-7 EV` |
+| `tone_shadows` | `iop/toneequal/simple/-6 EV` |
+| `tone_light_shadows` | `iop/toneequal/simple/-5 EV` |
+| `tone_midtones` | `iop/toneequal/simple/-4 EV` |
+| `tone_dark_highlights` | `iop/toneequal/simple/-3 EV` |
+| `tone_highlights` | `iop/toneequal/simple/-2 EV` |
+| `tone_whites` | `iop/toneequal/simple/-1 EV` |
+| `tone_speculars` | `iop/toneequal/simple/+0 EV` |
+| `tone_mask_exposure` | `iop/toneequal/mask exposure compensation` |
+| `tone_mask_contrast` | `iop/toneequal/mask contrast compensation` |
+| `tone_smoothing` | `iop/toneequal/smoothing diameter` |
+| `tone_feathering` | `iop/toneequal/edges refinement@<feathering` |
+| `color_white_level` | `iop/colorequal/white level` |
+| `color_hue_curve` | `iop/colorequal/hue curve` |
+| `color_threshold` | `iop/colorequal/saturation threshold` |
+| `color_contrast` | `iop/colorequal/contrast` |
 
 `set_control` takes real units for all of them and reports what darktable applied (a value past the
 slider's limit is clamped and flagged). Ranges and defaults are in the `darktable_guide`. Notes:
 `highlight_clip` is raw-only (refused on JPEG/PNG), `denoise_strength` is much weaker on JPEGs, and
 a photo should use one tone mapper (`filmic_contrast`, `sigmoid_*` or `agx_*`) at a time.
+
+### Tone and colour by range
+
+`tone_equalizer(shadows, midtones, highlights)` moves the dark, middle and bright tones by up to
++-2 EV each (the nine bands of darktable's tone equalizer, `tone_blacks` ... `tone_speculars`, are
+the `-8 EV` ... `0 EV` controls above). The bands act on a blurred brightness map of the photo, and
+that map has to be fitted to the photo or a bright photo's highlights (or a dark one's shadows) sit
+outside the bands. By default the tool runs darktable's own auto-adjust for the map first
+(`tone_mask_exposure`, `tone_mask_contrast`; 10 to 35 seconds, the first time after opening a photo can
+take two rounds) by driving the module's two "wand" buttons, which only work while the module is
+expanded on its "advanced" page and on screen, so the tool does that step by step with short pauses
+(a Lua call that sleeps stalls darktable's redraws and the wands stop working). Pass `auto_mask=false`
+to keep the map as it is. A request that would squeeze the tones together or swap their order is
+refused (the check uses the fitted `tone_mask_contrast`; it was calibrated on test images, so treat
+it as a guide).
+
+`color_equalizer(hue, saturation, brightness, hue_shift)` changes one of the eight hues
+(`red` ... `magenta`; `skin`, `sky`, `foliage`, `teal` and `purple` are accepted names). It sets
+darktable's per-hue sliders rather than adding eight times three more names to `set_control`, because
+one call can change several channels of one hue and the hue names are the natural thing to say. darktable
+sometimes ignores a slider change made right after the darkroom was re-entered, so both tools read the
+edit back from the XMP sidecar and repeat the change until darktable keeps it. The options of the module
+(`color_white_level`, `color_hue_curve`, `color_threshold`, `color_contrast`) are plain controls.
 
 ### Crop and straighten
 

@@ -7,6 +7,7 @@ import inspect
 import os
 import re
 import shutil
+import struct
 import tempfile
 import time
 from pathlib import Path
@@ -1537,6 +1538,295 @@ def straighten(degrees: float, crop_to_fit: bool = True) -> dict[str, Any]:
         return {"ok": False, "error": "bad_flag", "message": "crop_to_fit must be a boolean"}
     return _sidecar_edit(lambda sidecar, geometry: framing.set_straighten(
         sidecar, geometry, degrees, crop_to_fit))
+
+
+_TONE_MASK_RANGES = {"exposure": (-4.0, 4.0), "contrast": (-2.0, 2.0)}  # the sliders' soft ranges, EV
+
+
+def _tone_mask_ev(position: Any, kind: str) -> float | None:
+    """A mask slider's value in EV from its 0..1 slider position; None at or past the ends of the
+    slider's range (the range stretches there, so the position no longer maps to a value)."""
+    low, high = _TONE_MASK_RANGES[kind]
+    if isinstance(position, bool) or not isinstance(position, (int, float)) or not 0.0 < position < 1.0:
+        return None
+    return round(low + position * (high - low), 3)
+
+
+def _failed(reply: Any) -> bool:
+    return not isinstance(reply, dict) or "error" in reply
+
+
+def _history_params(operation: str) -> tuple[bool, bytes | None]:
+    """The parameters of a module as the open photo's history holds them (read from the XMP sidecar after
+    darktable flushes the history): (readable, params), with params None when the module is not in the
+    edit or is off. `readable` is False when there is no sidecar to read."""
+    try:
+        info = bridge.call("sidecar_info", timeout=90)
+        path = Path(str(info.get("sidecar", ""))) if isinstance(info, dict) else None
+        if path is None or not path.is_file():
+            return False, None
+        item = masks.Sidecar.parse(path.read_text(encoding="utf-8")).latest(operation)
+    except Exception:  # noqa: BLE001 - verification is best effort; the caller falls back to a blind second pass
+        return False, None
+    return True, (item.params if item is not None and item.enabled else None)
+
+
+def _set_verified(func: str, args: tuple, operation: str, matches) -> Any:
+    """Run a bridge call that sets sliders and make sure darktable kept it. Measured: darktable sometimes
+    swallows a slider set (it reports the value, but no history entry is written), mostly shortly after the
+    darkroom was re-entered (every `get_preview` and sidecar read does that), so the history is read back and
+    the call repeated until `matches(params)` holds. Without a readable sidecar it just runs the call twice.
+    The waits are here, not in Lua: a sleeping Lua call stalls darktable's redraws."""
+    reply: Any = None
+    for attempt in range(_SET_ATTEMPTS):
+        if attempt:
+            time.sleep(_SET_SETTLE_SECONDS)
+        reply = bridge.call(func, *args, timeout=60)
+        if _failed(reply):
+            return reply
+        time.sleep(_SET_SETTLE_SECONDS)
+        readable, params = _history_params(operation)
+        if not readable:
+            return bridge.call(func, *args, timeout=60)
+        if params is not None and matches(params):
+            return reply
+    return {"error": "darktable did not keep the setting after several tries (it can ignore a change made "
+                     "while it is busy); wait a few seconds and call again",
+            "code": "not_applied"}
+
+
+_SET_SETTLE_SECONDS = 1.6
+_SET_ATTEMPTS = 3
+
+
+def _tone_bands_match(values: list[float]):
+    def matches(params: bytes) -> bool:
+        if len(params) < 72:
+            return False
+        stored = struct.unpack("<15f3i", params[:72])[:9]   # the nine bands, -8 EV first, in EV
+        return all(abs(a - b) < 0.01 for a, b in zip(stored, values))
+    return matches
+
+
+def _color_params_match(hue: str, saturation: float | None, brightness: float | None, hue_shift: float | None):
+    index = list(controls.COLOR_HUES).index(hue)
+
+    def matches(params: bytes) -> bool:
+        if len(params) < 128:
+            return False
+        stored = struct.unpack("<6fi24ff", params[:128])   # 8 saturations, 8 hue shifts (degrees), 8 brightnesses
+        return ((saturation is None or abs(stored[7 + index] - saturation) < 0.005)
+                and (hue_shift is None or abs(stored[15 + index] - hue_shift) < 0.05)
+                and (brightness is None or abs(stored[23 + index] - brightness) < 0.005))
+    return matches
+_TONE_FIT_ATTEMPTS = 4
+
+
+def _tone_mask(fit: bool) -> dict[str, Any]:
+    """The tone equalizer's mask sliders (as 0..1 positions), after running darktable's auto-adjust wands
+    for mask exposure and then mask contrast when `fit`. A wand does nothing while the mask is still
+    being computed, so each one is pressed again until its slider moves (it may not move if the mask
+    was already centred; that is reported as not moved)."""
+    if not fit:
+        state = bridge.call("tone_mask_state")
+        return state if isinstance(state, dict) else {"error": "unexpected reply from darktable"}
+    steps = ("enable", "collapse", "expand", "page")
+    result: dict[str, Any] = {}
+    for attempt in range(2):
+        # Measured: the first fit after a photo is opened can fail outright (the wands never act, most often
+        # on raw); preparing again then works. A fit whose exposure wand moved its slider is not repeated.
+        for step in steps if attempt == 0 else steps[1:]:  # one call each: darktable's window needs a turn between
+            prepared = bridge.call("tone_mask_prepare", step)
+            if _failed(prepared):
+                return prepared if isinstance(prepared, dict) else {"error": "unexpected reply from darktable"}
+            time.sleep(0.5)
+        result = _press_tone_wands()
+        if _failed(result) or result["exposure_moved"]:
+            break
+    return result
+
+
+def _press_tone_wands() -> dict[str, Any]:
+    time.sleep(2.0)  # let the mask preview and the graph draw
+    state = bridge.call("tone_mask_state")
+    if _failed(state):
+        return state if isinstance(state, dict) else {"error": "unexpected reply from darktable"}
+    moved = {}
+    for kind in ("exposure", "contrast"):
+        moved[kind] = False
+        for _ in range(_TONE_FIT_ATTEMPTS):
+            before = state[f"{kind}_position"]
+            pressed = bridge.call("tone_mask_press", kind)
+            if _failed(pressed):
+                return pressed if isinstance(pressed, dict) else {"error": "unexpected reply from darktable"}
+            time.sleep(2.2)
+            state = bridge.call("tone_mask_state")
+            if _failed(state):
+                return state if isinstance(state, dict) else {"error": "unexpected reply from darktable"}
+            if abs(state[f"{kind}_position"] - before) > 1e-4:
+                moved[kind] = True
+                break
+    return {**state, "exposure_moved": moved["exposure"], "contrast_moved": moved["contrast"]}
+
+
+@mcp.tool()
+def tone_equalizer(shadows: float = 0.0, midtones: float = 0.0, highlights: float = 0.0,
+                   auto_mask: bool = True) -> dict[str, Any]:
+    """Lighten or darken the dark, middle or bright tones of the photo, with darktable's tone equalizer.
+
+    Each argument is a change in EV (stops), -2 to +2, for one range of the photo's tones: positive
+    brightens that range, negative darkens it. The three ranges fade into each other smoothly, so
+    "lift the shadows 1 EV, pull the highlights 0.7 EV" is `tone_equalizer(shadows=1, highlights=-0.7)`.
+    The tones are changed wherever they sit in the picture, with no mask, and local contrast is kept
+    better than with `shadows` / `highlights` (the shadows_highlights module); it cannot pick a place or
+    a colour (use `add_parametric_mask` / `add_mask` for that).
+
+    Every call sets ALL ranges: one you leave out goes back to 0, so give the whole change each time;
+    `tone_equalizer()` alone flattens the curve. `shadows` also moves the very darkest tones (the
+    `tone_blacks` and `tone_deep_shadows` bands) and `highlights` the very brightest (`tone_whites`,
+    `tone_speculars`). For finer work set the nine darktable bands with `set_control`:
+    `tone_blacks` (-8 EV), `tone_deep_shadows` (-7), `tone_shadows` (-6), `tone_light_shadows` (-5),
+    `tone_midtones` (-4), `tone_dark_highlights` (-3), `tone_highlights` (-2), `tone_whites` (-1),
+    `tone_speculars` (0 EV); each is -2..2 EV.
+
+    auto_mask (default true): the bands act on a blurred brightness map of the photo, and only do their
+    job when that map is spread over the -8..0 EV scale with the photo's middle near -4 EV. This runs
+    darktable's own auto-adjust for the map's exposure and contrast first (10 to 35 seconds): without
+    it a bright photo's highlights, or a dark photo's shadows, sit outside the bands and the sliders
+    seem to do nothing. Pass false to skip the fit on later calls for the same photo (the map stays
+    where it was fitted) or to keep a map you set with `tone_mask_exposure` / `tone_mask_contrast`. The
+    reply gives the map's `exposure_ev` / `contrast_ev` and whether the fit moved them.
+
+    Lifting one range much more than its neighbour squeezes the tones between them together (they
+    stop rising, or swap order). The tool estimates this and refuses such a request, and warns when
+    it is close, so lift neighbouring ranges together (shadows and midtones) or by less; a photo
+    whose tones are packed into few stops (a large `contrast_ev`) tolerates less. Works on raw and
+    JPEG photos; call `get_preview` afterwards to judge the result.
+    """
+    zones = {"shadows": shadows, "midtones": midtones, "highlights": highlights}
+    for name, value in zones.items():
+        error = _bad_number(value, name, -controls.TONE_BAND_LIMIT, controls.TONE_BAND_LIMIT)
+        if error:
+            return error
+    if not isinstance(auto_mask, bool):
+        return {"ok": False, "error": "bad_auto_mask", "message": "auto_mask must be true or false"}
+    values = controls.tone_band_values(zones)
+
+    def run() -> dict[str, Any]:
+        mask = _tone_mask(auto_mask)
+        if "error" in mask:
+            return mask
+        exposure = _tone_mask_ev(mask.get("exposure_position"), "exposure")
+        contrast = _tone_mask_ev(mask.get("contrast_position"), "contrast")
+        position = mask.get("contrast_position")
+        spread = contrast if contrast is not None else (  # at the end of the slider's range: assume its extreme
+            _TONE_MASK_RANGES["contrast"][1] if isinstance(position, (int, float)) and position >= 1.0
+            else _TONE_MASK_RANGES["contrast"][0] if isinstance(position, (int, float)) else 0.0)
+        steepest = controls.tone_steepness(values, spread)
+        if steepest >= 1.0:
+            return {"error": "these values would squeeze the tones together or swap their order: a range is lifted "
+                             "or lowered much more than its neighbour"
+                             + (f" (the photo's tones are spread over a mask contrast of {contrast:+.1f} EV, "
+                                "which makes this worse)" if contrast is not None and contrast > 0.3 else "")
+                             + f". Estimated steepness {steepest:.2f}, limit 1. Use smaller values, or move the "
+                               "neighbouring range the same way."
+                             + (" The mask was fitted; no band was changed." if auto_mask else ""),
+                    "code": "tone_curve_too_steep"}
+        spec = ";".join(f"{name}={value!r}" for name, value in zip(controls.TONE_BANDS, values))
+        done = _set_verified("tone_equalizer", (spec,), "toneequal", _tone_bands_match(values))
+        if _failed(done):
+            return done if isinstance(done, dict) else {"error": "unexpected reply from darktable"}
+        applied = done.get("bands") or {}
+        reply: dict[str, Any] = {
+            "zones_ev": zones,
+            "bands_ev": {name: round(applied[name], 3) for name in controls.TONE_BANDS if name in applied},
+            "mask": {"exposure_ev": exposure, "contrast_ev": contrast, "fitted": bool(auto_mask),
+                     "exposure_moved": mask.get("exposure_moved"), "contrast_moved": mask.get("contrast_moved")},
+            "steepness": round(steepest, 2),
+        }
+        warnings = []
+        if steepest >= 0.6:
+            warnings.append("steep change between neighbouring ranges: tones in between are squeezed together "
+                            "and may look flat or harsh; use smaller values or check with get_preview")
+        if auto_mask and not (mask.get("exposure_moved") or mask.get("contrast_moved")):
+            warnings.append("the auto-fit did not move the mask sliders: either the mask was already centred "
+                            "or darktable was busy; check with get_preview")
+        if warnings:
+            reply["warnings"] = warnings
+        return reply
+
+    return _guard(run)
+
+
+@mcp.tool()
+def color_equalizer(hue: str, saturation: float | None = None, brightness: float | None = None,
+                    hue_shift: float | None = None) -> dict[str, Any]:
+    """Change one colour range of the photo (its saturation, brightness and/or hue), with darktable's
+    color equalizer. Other colours and greys stay as they are.
+
+    hue: the colour range: red, orange, yellow, green, cyan, blue, lavender or magenta. Plain names
+    work too: skin (= orange), sky (= blue), foliage or grass (= green), teal (= cyan), purple or
+    violet (= lavender), pink (= magenta).
+    saturation: darktable's own percent scale for that colour's saturation, -100 to +100; 0 = unchanged.
+    It is not a percent of the colour's chroma: measured on saturated test colours, -50 took the chroma of
+    green down by about 80% (raw photo: 70%), of blue by 30% to 60%, and +50 raised red's by about 27%,
+    so start with half of what you want and check with `get_preview`.
+    brightness: the same scale for that colour's lightness, -100 to +100; 0 = unchanged.
+    hue_shift: degrees to rotate that colour, -180 to +180; positive moves it towards the next hue in
+    the list above (red -> orange -> yellow ... -> magenta), negative the other way. A saturated colour
+    can turn by less than asked (blue +30 turned a test patch by 9 degrees, a blue in a raw photo by 21).
+    Give at least one of the three; the ones left out are not touched. Call it once per colour
+    range; earlier colours keep their settings. To undo one, pass 0 for each value you changed.
+    The change fades smoothly into the neighbouring hues: the next hue on each side moves a good part
+    of the way (measured: green -50 also took cyan's chroma down by 30% in a raw photo), hues two or more
+    steps away by only a few percent. Greys do not change. Use `saturation` / `vibrance` for the whole
+    picture, and `add_parametric_mask` (hue) when only part of the picture in that colour should change.
+    The wide-range options of the module are `color_white_level`, `color_threshold`, `color_contrast`,
+    `color_hue_curve` (set with `set_control`).
+
+    darktable sometimes ignores a slider change made right after the darkroom was re-entered (each
+    `get_preview` does that); this tool reads the edit back and repeats the change until it is kept, so
+    it takes a few seconds, and reports `not_applied` if darktable never keeps it. Works on raw and JPEG
+    photos; call `get_preview` afterwards.
+    """
+    if not isinstance(hue, str):
+        return {"ok": False, "error": "bad_hue", "message": "hue must be text such as 'green'"}
+    name = hue.strip().lower()
+    name = controls.COLOR_ALIASES.get(name, name)
+    if name not in controls.COLOR_HUES:
+        return {"ok": False, "error": "unknown_hue",
+                "message": f"'{hue}' is not a colour range. Valid: {list(controls.COLOR_HUES)}; "
+                           f"also {sorted(controls.COLOR_ALIASES)}"}
+    for label, value, limit in (("saturation", saturation, 100.0), ("brightness", brightness, 100.0),
+                                ("hue_shift", hue_shift, 180.0)):
+        if value is not None:
+            error = _bad_number(value, label, -limit, limit)
+            if error:
+                return error
+    if saturation is None and brightness is None and hue_shift is None:
+        return {"ok": False, "error": "nothing_to_set",
+                "message": "give at least one of saturation, brightness or hue_shift"}
+    # darktable stores saturation and brightness as multipliers (1 = unchanged); its sliders show percent.
+    stored_saturation = None if saturation is None else 1.0 + saturation / 100.0
+    stored_brightness = None if brightness is None else 1.0 + brightness / 100.0
+
+    def run() -> dict[str, Any]:
+        shift = None if hue_shift is None else float(hue_shift)
+        done = _set_verified("color_equalizer", (name, stored_saturation, stored_brightness, shift), "colorequal",
+                             _color_params_match(name, stored_saturation, stored_brightness, shift))
+        if _failed(done):
+            return done if isinstance(done, dict) else {"error": "unexpected reply from darktable"}
+        applied = done.get("applied") or {}
+        reply: dict[str, Any] = {"hue": name}
+        if "saturation" in applied:
+            reply["saturation_percent"] = round((applied["saturation"] - 1.0) * 100.0, 2)
+        if "brightness" in applied:
+            reply["brightness_percent"] = round((applied["brightness"] - 1.0) * 100.0, 2)
+        if "hue_shift" in applied:
+            reply["hue_shift_degrees"] = round(applied["hue_shift"], 2)
+        return reply
+
+    return _guard(run)
 
 
 MAX_RECIPE_STEPS = 50
