@@ -236,8 +236,8 @@ lighttable selection instead.
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `open_in_darkroom` | `query` | Open the first photo whose filename contains `query` in the darkroom, so edits are visible. |
-| `get_current_image` | — | Report which photo is open in the darkroom (the one edits apply to). |
+| `open_in_darkroom` | `query=""`, `image_id=None`, `folder=""` | Open a photo in the darkroom, so edits are visible. `query` is a filename substring; when several library photos match, the first opens and the result reports `match_count` and `other_candidates` (id, filename, folder, version). Pass `image_id` (exact; needed for virtual copies) and/or `folder` to choose. |
+| `get_current_image` | — | Report which photo is open in the darkroom (the one edits apply to): id, folder, rating, raw?, size, edited?, key EXIF. |
 | `adjust` | `control`, `direction`, `amount=3` | Nudge one control and watch it change live. `control`: brightness/exposure, warmth/temperature, tint, contrast, saturation, vibrance, shadows, highlights, filmic_contrast, whites, blacks. `direction`: up/down. `amount`: 1 (tiny) – 10 (large). |
 | `reset_current` | — | Discard all edits on the current photo and start over. (Re-applies darktable's scene-referred defaults, incl. color calibration — not the camera's as-shot look.) |
 | `set_control` | `control`, `value` | Set an **exact** value in real units (e.g. `exposure` 1.2 EV, `shadows` 10). Returns the readback (exposure converted to EV). Prefer this over `adjust` for repeatable edits. |
@@ -267,7 +267,7 @@ darktable otherwise leaves WB at D65 and the frame goes orange).
 | `import_style` | `path` | Import a `.dtstyle` file (e.g. a downloaded style or LUT-based look pack). |
 | `export_style` | `name`, `directory` | Export a saved style to a `.dtstyle` file to share or back up. |
 | `delete_style` | `name` | Delete a saved style by name. |
-| `copy_edit` | `from_query`, `all_selected=false` | Copy the full edit from one photo (matched by filename substring) onto the current photo or the whole selection. |
+| `copy_edit` | `from_query`, `all_selected=false`, `from_image_id=None`, `from_folder=""` | Copy the full edit from one photo (matched by filename substring) onto the current photo or the whole selection. If several photos match, nothing is changed and the `ambiguous_source` error lists `candidates`; repeat with `from_image_id` or `from_folder`. |
 
 ### Preview
 
@@ -307,7 +307,7 @@ so in `warnings`.
 | `remove_tag` | `tag`, `all_selected=false` | Detach a tag from the current photo (or the selection). |
 | `get_tags` | — | List the tags attached to the current photo. |
 | `set_metadata` | `field`, `value` | Set a metadata field: title/creator/publisher/rights/description. |
-| `get_metadata` | — | Get the current photo's metadata, key EXIF (camera, lens, ISO, aperture, exposure), and GPS. |
+| `get_metadata` | — | Get the current photo's metadata, EXIF (camera, lens, ISO, aperture, shutter, focal length, capture time), state (id, folder, raw?, width/height, edited?), and GPS. |
 | `set_location` | `latitude`, `longitude`, `elevation=None` | Geotag the current photo with GPS coordinates (elevation in metres, optional). |
 
 ### Library & export
@@ -315,10 +315,14 @@ so in `warnings`.
 | Tool | Parameters | Description |
 |---|---|---|
 | `list_images` | `filter=""`, `limit=50` | List photos in the library, optionally filtered by a filename substring. |
-| `list_collection` | `limit=100` | List photos in darktable's current collection (the active lighttable filter). |
+| `list_collection` | `limit=100` | List photos (with ids and folders) in darktable's current collection (the active lighttable filter). |
 | `get_selection` | — | List the photos currently selected in the lighttable. |
-| `duplicate_image` | — | Create a virtual copy of the current photo with its own independent edits. |
+| `duplicate_image` | `with_edit=false` | Create a virtual copy of the current photo and return its `new_id`. `with_edit=true` keeps the current edit (an A/B variant); open the copy with `open_in_darkroom(image_id=new_id)`. |
 | `import_images` | `path` | Import a photo file or a whole folder into the library. |
+| `search_images` | `filename`, `folder`, `min_rating`, `max_rating`, `rejected`, `color`, `tag`, `tag_match="exact"`, `camera`, `lens`, `iso_min`, `iso_max`, `focal_min`, `focal_max`, `date_from`, `date_to`, `edited`, `limit=50`, `include_tags=true` | Find photos by what they are (all criteria optional, AND-combined). Returns up to `limit` (max 500) entries with id, filename, folder, version, rating, color labels, tags, `is_altered` and EXIF, plus `matched`, `truncated` and `scanned`. Searches ~2,000 photos in well under a second. |
+| `set_collection` | `rules=None`, `reset=false` | Make the lighttable show a filtered set using darktable's collection rules: fields `folder`, `film_roll`, `tag`, `rating`, `color_label`, `camera`, `lens`, `iso`, `date`, `filename`, combined with `and` / `or` / `except`. `reset=true` shows all images again. Confirm with `list_collection`, then use `all_selected=true` tools. |
+| `list_folders` | — | List the film rolls (folders photos were imported from) with photo counts. |
+| `group_images` | `action`, `image_ids=None`, `all_selected=false` | `group` / `ungroup` / `set_leader` / `get` for burst and bracket groups, on the given ids, the selection or the current photo. |
 | `export_image` | `path`, `format="jpeg"`, `max_size=0`, `overwrite=false` | Export the current edited photo to a real file from inside the GUI. `format`: jpeg/png/tiff. `max_size`: cap the long edge in pixels (`0` = full resolution). The parent folder must already exist. Existing files are refused unless `overwrite=true`. Full-res GUI exports crashed darktable 5.6.2 on Linux — prefer `export_headless`. |
 
 ### Headless rendering & culling (darktable-cli)
