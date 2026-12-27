@@ -68,6 +68,11 @@ _UNMODELLED_GEOMETRY = {"ashift": "rotate and perspective", "clipping": "crop an
                         "lens": "lens correction", "liquify": "liquify",
                         "rotatepixels": "rotate pixels", "scalepixels": "scale pixels",
                         "enlargecanvas": "enlarge canvas", "borders": "framing"}
+_ASHIFT_VERSION = 5              # dt_iop_ashift_params_t, as framing.py writes it
+_ASHIFT_SIZE = 892
+_ASHIFT_HEAD = "<8f2i4f"         # rotation, shift v/h, shear, f_length, crop_factor, orthocorr, aspect, mode,
+                                 # cropmode, then the kept box cl, cr, ct, cb
+_MAX_MODELLED_ROTATION = 45.0    # degrees; straighten itself stops at 10
 # Only these matter for a mask on any module; the rest sit late in the pipeline.
 _EARLY_GEOMETRY = ("ashift", "clipping", "lens", "liquify", "rotatepixels", "scalepixels")
 
@@ -117,6 +122,10 @@ class Geometry:
     crop: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)   # left, top, right, bottom
     border: tuple[int, int, int, int] = (0, 0, 0, 0)                 # raw left, top, right, bottom
     warnings: tuple[str, ...] = ()
+    # A plain rotation by the `ashift` module, as (degrees, cl, cr, ct, cb): the angle (positive =
+    # counter-clockwise on screen) and the box that module keeps of the rotated frame, as fractions.
+    # It runs first (before orientation and crop), on the sensor image without its raw border.
+    rotation: tuple[float, float, float, float, float] | None = None
 
     @property
     def _inner(self) -> tuple[float, float]:
@@ -128,9 +137,40 @@ class Geometry:
         return float(min(self.width, self.height))
 
     @property
+    def _rotated(self) -> tuple[float, float, float, float, float, float, float, float, float, float]:
+        """The rotation module's frame, worked out the way ashift.c does it for a pure rotation:
+        (cos, sin, umin, vmin, out_w, out_h, offset_x, offset_y, in_w, in_h). The input is turned about
+        its centre; the output is the bounding box of the four turned corner pixels (+1), narrowed to
+        the kept box, and its origin sits at that box's top-left corner."""
+        degrees, cl, cr, ct, cb = self.rotation or (0.0, 0.0, 1.0, 0.0, 1.0)
+        u, v = self._inner
+        cos, sin = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+        turned = [(cos * (x - u / 2) + sin * (y - v / 2) + u / 2, -sin * (x - u / 2) + cos * (y - v / 2) + v / 2)
+                  for x in (0.0, u - 1) for y in (0.0, v - 1)]
+        umin, vmin = min(t[0] for t in turned), min(t[1] for t in turned)
+        out_w = math.floor((max(t[0] for t in turned) - umin + 1.0) * (cr - cl))
+        out_h = math.floor((max(t[1] for t in turned) - vmin + 1.0) * (cb - ct))
+        return cos, sin, umin, vmin, out_w, out_h, out_w / (cr - cl) * cl, out_h / (cb - ct) * ct, u, v
+
+    def _to_rotated(self, x: float, y: float) -> tuple[float, float]:
+        """Fractions of the sensor image -> fractions of the rotation module's output."""
+        cos, sin, umin, vmin, out_w, out_h, off_x, off_y, u, v = self._rotated
+        dx, dy = x * u - u / 2, y * v - v / 2
+        return ((cos * dx + sin * dy + u / 2 - umin - off_x) / out_w,
+                (-sin * dx + cos * dy + v / 2 - vmin - off_y) / out_h)
+
+    def _from_rotated(self, x: float, y: float) -> tuple[float, float]:
+        """Fractions of the rotation module's output -> fractions of the sensor image."""
+        cos, sin, umin, vmin, out_w, out_h, off_x, off_y, u, v = self._rotated
+        dx, dy = x * out_w + off_x + umin - u / 2, y * out_h + off_y + vmin - v / 2
+        return (cos * dx - sin * dy + u / 2) / u, (sin * dx + cos * dy + v / 2) / v
+
+    @property
     def display_size(self) -> tuple[float, float]:
-        """Pixel size of the displayed photo (after orientation and crop)."""
+        """Pixel size of the displayed photo (after rotation, orientation and crop)."""
         inner_w, inner_h = self._inner
+        if self.rotation is not None:
+            inner_w, inner_h = self._rotated[4:6]
         if self.orientation & _SWAP_XY:
             inner_w, inner_h = inner_h, inner_w
         left, top, right, bottom = self.crop
@@ -146,6 +186,8 @@ class Geometry:
             x = 1.0 - x
         if self.orientation & _FLIP_Y:
             y = 1.0 - y
+        if self.rotation is not None:
+            x, y = self._from_rotated(x, y)
         inner_w, inner_h = self._inner
         return ((self.border[0] + x * inner_w) / self.width,
                 (self.border[1] + y * inner_h) / self.height)
@@ -154,6 +196,8 @@ class Geometry:
         inner_w, inner_h = self._inner
         x = (x * self.width - self.border[0]) / inner_w
         y = (y * self.height - self.border[1]) / inner_h
+        if self.rotation is not None:
+            x, y = self._to_rotated(x, y)
         if self.orientation & _FLIP_X:
             x = 1.0 - x
         if self.orientation & _FLIP_Y:
@@ -180,7 +224,9 @@ class Geometry:
             dx = -dx
         if self.orientation & _FLIP_Y:
             dy = -dy
-        return math.degrees(math.atan2(dy, dx))
+        # a rotation by +r (counter-clockwise on screen) turns a stored direction by -r in the image
+        turn = self.rotation[0] if self.rotation is not None else 0.0
+        return math.degrees(math.atan2(dy, dx)) + turn
 
     @property
     def mirrored(self) -> bool:
@@ -362,7 +408,7 @@ def _wrap_degrees(value: float) -> float:
 
 def _angle_to_display(mask_degrees: float, geometry: Geometry) -> float:
     """The inverse of `Geometry.angle_to_mask`: a stored angle as an on-screen angle."""
-    a = math.radians(mask_degrees)
+    a = math.radians(mask_degrees - (geometry.rotation[0] if geometry.rotation is not None else 0.0))
     dx, dy = math.cos(a), math.sin(a)
     if geometry.orientation & _FLIP_Y:
         dy = -dy
@@ -680,12 +726,66 @@ class Sidecar:
                     and candidate[1] + candidate[3] < height:
                 border = candidate
 
+        rotation = None
         for operation in _EARLY_GEOMETRY:
             entry = self.latest(operation)
             if entry is not None and entry.enabled:
+                if operation == "ashift":
+                    inner = (float(width - border[0] - border[2]), float(height - border[1] - border[3]))
+                    rotation, problem = self._plain_rotation(entry, inner)
+                    if problem is not None:
+                        warnings.append(f"rotate and perspective is active ({problem}); mask positions are "
+                                        "approximate — check with get_preview")
+                    continue
                 warnings.append(f"{_UNMODELLED_GEOMETRY[operation]} is active; mask positions are approximate "
                                 "— check with get_preview")
-        return Geometry(width, height, orientation, crop, border, tuple(warnings))
+        return Geometry(width, height, orientation, crop, border, tuple(warnings), rotation)
+
+    def _plain_rotation(self, entry: HistoryItem, inner: tuple[float, float]
+                        ) -> tuple[tuple[float, float, float, float, float] | None, str | None]:
+        """Read the `ashift` entry as a plain rotation: (rotation, None) when it is exactly that (or
+        does nothing: then rotation is None), else (None, why it is not modelled). Anything that is
+        not provably a plain rotation, in a module order this was checked for, stays unmodelled."""
+        params = entry.params
+        if entry.modversion != _ASHIFT_VERSION or len(params) != _ASHIFT_SIZE:
+            return None, "settings in an unsupported version"
+        (degrees, shift_v, shift_h, shear, _f, _c, _o, aspect, mode, _crop,
+         cl, cr, ct, cb) = struct.unpack_from(_ASHIFT_HEAD, params)
+        if any(not math.isfinite(v) for v in (degrees, shift_v, shift_h, shear, aspect)):
+            return None, "unreadable settings"
+        if any(abs(v) > 1e-6 for v in (shift_v, shift_h, shear)):
+            return None, "lens shift or shear"
+        if mode == 1 and abs(aspect - 1.0) > 1e-4:
+            return None, "aspect adjustment"
+        if any(not math.isfinite(v) for v in (cl, cr, ct, cb)):
+            cl, cr, ct, cb = 0.0, 1.0, 0.0, 1.0           # darktable treats a NaN box as "not cropped"
+        if not (0.0 <= cl < cr <= 1.0 and 0.0 <= ct < cb <= 1.0):
+            return None, "an unreadable crop box"
+        if abs(degrees) > _MAX_MODELLED_ROTATION:
+            return None, f"rotation beyond {_MAX_MODELLED_ROTATION:g} degrees"
+        if abs(degrees) < 1e-4 and (cl, cr, ct, cb) == (0.0, 1.0, 0.0, 1.0):
+            return None, None                              # ashift's own "neutral": it does nothing
+        if len({i.multi_priority for i in self.active_history() if i.operation == "ashift"}) > 1:
+            return None, "several instances"
+        try:
+            names = [name for name, _number in self.iop_order_list()]
+            if not names.index("ashift") < names.index("flip") < names.index("crop"):
+                return None, "a custom module order"
+        except (MaskError, ValueError):
+            return None, "a module order that is not darktable 5.x's built-in one"
+        rotation = (float(degrees), float(cl), float(cr), float(ct), float(cb))
+        if min(Geometry(int(inner[0]), int(inner[1]), rotation=rotation)._rotated[4:6]) < 4:
+            return None, "a crop box that leaves almost nothing"
+        return rotation, None
+
+    def runs_before_rotation(self, operation: str) -> bool:
+        """True when `operation` sits before `ashift` in this photo's pipeline order: its shapes are
+        then placed on the photo before it is rotated."""
+        try:
+            names = [name for name, _number in self.iop_order_list()]
+            return names.index(operation) < names.index("ashift")
+        except (MaskError, ValueError):
+            return False
 
 
 # ---- attaching masks to a module ------------------------------------------------------------
@@ -729,6 +829,10 @@ def add_mask(sidecar: Sidecar, operation: str, shapes: list[Any], geometry: Geom
         raise MaskError("bad_module", "retouch keeps its own shapes; use the retouch tool instead")
     if not isinstance(shapes, list) or not 1 <= len(shapes) <= 50:
         raise MaskError("bad_shape", "shapes must be a list of 1 to 50 shape objects")
+    if geometry.rotation is not None and sidecar.runs_before_rotation(operation):
+        raise MaskError("mask_before_rotation", f"'{operation}' runs before the photo is rotated, so shapes "
+                        "drawn on it are placed on the unrotated photo, which is not modelled",
+                        hint="Remove the rotation (straighten(0)), add the mask, then straighten again.")
     item = sidecar.latest(operation, instance)
     if item is None:
         raise MaskError("module_not_in_history", f"'{operation}' has no entry in this photo's edit history",
@@ -853,8 +957,13 @@ def list_masks(sidecar: Sidecar, geometry: Geometry | None) -> dict[str, Any]:
         if instance:
             entry["name"] = item.multi_name
         modules.append(entry)
-    return {"modules": modules, "form_count": len(forms),
-            "warnings": list(geometry.warnings) if geometry else []}
+    warnings = list(geometry.warnings) if geometry else []
+    if geometry is not None and geometry.rotation is not None:
+        early = sorted({m["module"] for m in modules if m["shapes"] and sidecar.runs_before_rotation(m["module"])})
+        if early:
+            warnings.append(f"{early} run before the photo is rotated; their shapes are reported on the "
+                            "rotated photo and are approximate — check with get_preview")
+    return {"modules": modules, "form_count": len(forms), "warnings": warnings}
 
 
 # ---- retouch --------------------------------------------------------------------------------

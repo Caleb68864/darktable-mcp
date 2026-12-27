@@ -389,15 +389,145 @@ def test_missing_modules_are_listed_without_the_technical_ones():
     assert info.value.code == "no_modules"
 
 
-def test_extra_instances_are_refused_because_they_were_measured_not_to_apply():
-    source = photo()
-    item = source.latest("exposure")
-    attributes = masks._entry_attributes(item)
-    attributes.update(multi_priority="1", multi_name="second")
-    source.append_history(attributes, [])
+# ---- extra module instances ----------------------------------------------------------------
+# Rendered with real darktable 5.6.0: a source with exposure +1 EV and an instance 1 of -1 EV masked to a
+# circle, copied by name onto a second photo, renders the same as the source; onto a target with its own
+# instance 1 the copy becomes instance 2 and both survive.
+
+def v7(ev: float, *extra: str) -> masks.Sidecar:
+    """Like `photo` but with darktable 5.6's exposure (version 7) and its built-in JPEG module order."""
+    entries = [_entry(0, "colorin", bytes(8), 7), _entry(1, "flip", FLIP_AUTO, 2),
+               _entry(2, "exposure", struct.pack("<i4f2i", 0, 0.0, ev, 50.0, -4.0, 0, 1), 7), *extra]
+    sidecar = masks.Sidecar.parse(_xmp(entries))
+    sidecar.description.set(masks._DT + "iop_order_version", "5")
+    return reparse(sidecar)
+
+
+def with_instance(ev1: float = -1.0, masked: bool = True, base: float = 1.0, name: str = "") -> masks.Sidecar:
+    sidecar = v7(base)
+    masks.add_instance(sidecar, "exposure", name, {"exposure": ev1})
+    if masked:
+        masks.add_mask(sidecar, "exposure", CIRCLE, PLAIN, instance=1)
+    return reparse(sidecar)
+
+
+def instance_numbers(sidecar: masks.Sidecar) -> list[int]:
+    return [number for op, number in sidecar.iop_order_list() if op == "exposure"]
+
+
+def ev_of(sidecar: masks.Sidecar, instance: int) -> float:
+    return struct.unpack_from("<f", sidecar.latest("exposure", instance).params, 8)[0]
+
+
+def test_a_bare_name_copies_the_base_and_every_enabled_extra_instance_with_its_mask():
+    source, target = with_instance(), v7(-0.25)
+    report = history.copy_modules(source, target, ["exposure"])
+    result = reparse(target)
+    assert [c["instance"] for c in report["copied"]] == [0, 1] and "source_instance" not in report["copied"][1]
+    assert instance_numbers(result) == [0, 1]
+    assert ev_of(result, 0) == pytest.approx(1.0) and ev_of(result, 1) == pytest.approx(-1.0)
+    assert result.latest("exposure", 1).multi_name == "1" and report["replaced_on_target"] == ["exposure"]
+    group = struct.unpack_from("<i", result.latest("exposure", 1).blendop, masks._OFF_MASK_ID)[0]
+    assert any(form.id == group and form.is_group for form in result.forms())
+    # the order list is explicit now, and the module order around the instances is unchanged
+    assert [name for name, _n in result.iop_order_list() if name != "exposure"] == \
+        [name for name in masks.BUILTIN_ORDERS[5] if name != "exposure"]
+
+
+def test_the_targets_own_extra_instance_is_never_overwritten_by_a_bare_name():
+    source = with_instance(ev1=-1.0)
+    target = with_instance(ev1=-0.3, masked=False, base=0.0)
+    own = target.latest("exposure", 1).params
+    report = history.copy_modules(source, target, ["exposure"])
+    result = reparse(target)
+    assert [(c["instance"], c.get("source_instance")) for c in report["copied"]] == [(0, None), (2, 1)]
+    assert instance_numbers(result) == [0, 1, 2]                                  # placed after the target's own
+    assert result.latest("exposure", 1).params == own and ev_of(result, 2) == pytest.approx(-1.0)
+    assert result.latest("exposure", 2).multi_name == "2" and result.latest("exposure", 2).multi_priority == 2
+    again = history.copy_modules(source, target, ["exposure"])                    # adds again: documented
+    assert [c["instance"] for c in again["copied"]] == [0, 3]
+
+
+def test_name_colon_number_replaces_that_instance_and_leaves_the_others():
+    source = with_instance(ev1=-1.0)
+    target = with_instance(ev1=-0.3, masked=False, base=0.0)
+    masks.add_instance(target, "exposure", "mine", {"exposure": 0.2})
+    target = reparse(target)
+    own_two = target.latest("exposure", 2).params
+    report = history.copy_modules(source, target, ["exposure:1"])
+    result = reparse(target)
+    assert [(c["module"], c["instance"]) for c in report["copied"]] == [("exposure", 1)]
+    assert ev_of(result, 0) == pytest.approx(0.0) and ev_of(result, 1) == pytest.approx(-1.0)   # base untouched
+    assert result.latest("exposure", 2).params == own_two and instance_numbers(result) == [0, 1, 2]
+    assert report["replaced_on_target"] == ["exposure"]
+    plain = v7(0.0)                      # instance 0 alone is the old behaviour: no order list
+    history.copy_modules(source, plain, ["exposure:0"])
+    assert masks._DT + "iop_order_list" not in plain.description.attrib and ev_of(plain, 0) == pytest.approx(1.0)
+
+
+def test_instances_are_created_in_the_sources_relative_order_with_their_own_numbers():
+    source = with_instance()
+    masks.add_instance(source, "exposure", "third", {"exposure": 0.5})
+    source = reparse(source)
+    target = v7(0.5)
+    report = history.copy_modules(source, target, ["exposure"])
+    assert [c["instance"] for c in report["copied"]] == [0, 1, 2] and instance_numbers(reparse(target)) == [0, 1, 2]
+    assert reparse(target).latest("exposure", 2).multi_name == "third"
+    explicit = v7(0.5)                                                          # name:N creates it when missing
+    history.copy_modules(source, explicit, ["exposure:0", "exposure:2"])
+    assert instance_numbers(reparse(explicit)) == [0, 2]
+
+
+def test_switched_off_extra_instances_stay_behind_unless_named():
+    source = with_instance(masked=False)
+    masks.remove_instance(source, "exposure", 1)
+    source = reparse(source)
+    target = v7(0.5)
+    report = history.copy_modules(source, target, ["exposure"])
+    assert [c["instance"] for c in report["copied"]] == [0] and masks._DT + "iop_order_list" not in target.description.attrib
+    named = history.copy_modules(source, target, ["exposure:1"])
+    assert named["copied"][0]["instance"] == 1 and named["copied"][0]["enabled"] is False
+
+
+def test_unprovable_instance_copies_are_refused_and_change_nothing():
+    source = with_instance()
+    for bad in ("exposure:7", "exposure:x", "exposure:10"):
+        with pytest.raises(masks.MaskError) as info:
+            history.copy_modules(source, v7(0.5), [bad])
+        assert info.value.code in ("module_not_in_source", "bad_instance")
+    bare = v7(0.5, _entry(3, "colorbalancergb", COLORBALANCE, 5))                   # no exposure entry on the target
+    for element in [li for li in bare.history_seq.findall(masks._RDF + "li")
+                    if li.get(masks._DT + "operation") == "exposure"]:
+        bare.history_seq.remove(element)
+    with pytest.raises(masks.MaskError) as info:                                    # name:N without the base on the target
+        history.copy_modules(source, bare, ["exposure:1"])
+    assert info.value.code == "target_needs_base" and "exposure:0" in info.value.hint
+    legacy = photo()                                                                 # no known module order
     with pytest.raises(masks.MaskError) as info:
-        history.copy_modules(reparse(source), photo(), ["exposure"])
+        history.copy_modules(source, legacy, ["exposure"])
+    assert info.value.code == "unsupported_order" and ev(legacy) == pytest.approx(0.5)
+    crowded = v7(0.5)
+    for _ in range(9):
+        masks.add_instance(crowded, "exposure")
+    with pytest.raises(masks.MaskError) as info:
+        history.copy_modules(source, crowded, ["exposure"])
+    assert info.value.code == "too_many_instances"
+
+
+def test_modules_that_cannot_have_instances_are_still_refused():
+    source = photo(_entry(3, "crop", struct.pack("<4f2i", 0.1, 0.1, 0.9, 0.9, -1, -1), 3))
+    extra = masks._entry_attributes(source.latest("crop"))
+    extra.update(multi_priority="1")
+    source.append_history(extra, [])
+    with pytest.raises(masks.MaskError) as info:
+        history.copy_modules(reparse(source), v7(0.5), ["crop"])
     assert info.value.code == "multiple_instances" and "copy_edit" in info.value.hint
+
+
+def test_get_edit_lists_instances_as_separate_rows_with_a_selector():
+    rows = [r for r in history.describe_edit(with_instance(name="sky"))["modules"] if r["module"] == "exposure"]
+    assert [(r["instance"], r["selector"]) for r in rows] == [(0, "exposure"), (1, "exposure:1")]
+    assert rows[1]["label"] == "sky" and rows[1]["drawn_mask"] is True and rows[0]["drawn_mask"] is False
 
 
 # ---- warnings -------------------------------------------------------------------------------
@@ -575,6 +705,23 @@ def test_copy_modules_validates_its_arguments(lib):
         assert server.copy_modules("x", ["exposure"], **{flag: "yes"})["error"] == "bad_flag"
     assert server.copy_modules(["x"], ["exposure"])["error"] == "bad_from_query"
     assert lib.calls == []
+
+
+def test_copy_modules_takes_instance_selectors(lib):
+    assert server.copy_modules("x", ["exposure:x"])["error"] == "bad_instance"
+    assert server.copy_modules("x", ["exposure:10"])["error"] == "bad_instance"
+    assert server.copy_modules("x", ["exposure:-1"])["error"] == "bad_instance"
+    lib.add(5, "inst.jpg", with_instance())
+    lib.add(6, "empty.jpg", v7(0.0))
+    lib.open_id = 6
+    result = server.copy_modules(from_image_id=5, modules=["Exposure"])
+    assert result["ok"], result
+    assert [c["instance"] for c in result["result"]["copied"]] == [0, 1]
+    assert instance_numbers(lib.applied[-1][1]) == [0, 1]
+    only = server.copy_modules(from_image_id=5, modules=["exposure:1"])
+    assert only["ok"] and [c["instance"] for c in only["result"]["copied"]] == [1]
+    edit = server.get_edit(image_id=5)["result"]["modules"]
+    assert [row["selector"] for row in edit if row["module"] == "exposure"] == ["exposure", "exposure:1"]
 
 
 def test_copy_modules_to_the_selection_reports_every_photo(lib):

@@ -249,7 +249,8 @@ Do these first, before masks and retouch: they change what the picture's coordin
   Give a smaller box plus `aspect` to keep a subject: `crop(0.3, 0, 1, 1, "1:1")` is the largest
   square in the right 70%.
 - Always `get_preview` afterwards. Existing masks and retouch spots stay on the same picture
-  content when you crop; after `straighten` they move slightly and `list_masks` is approximate.
+  content when you crop or straighten, and `list_masks` reports them where they now appear. Masks
+  and retouch placed after a `straighten` land where you ask on the straightened picture.
 
 ## Local edits: masks and retouch
 Coordinates are fractions of the image `get_preview` returns: x 0 = left, 1 = right; y 0 = top,
@@ -305,8 +306,8 @@ before placing anything, and again afterwards to confirm it landed.
 - `list_masks` shows what is in place (shapes, opacity, blend mode, tone/colour ranges);
   `clear_mask(module)` removes a mask (`kind="drawn"` or `"parametric"` removes just that part;
   `clear_mask("retouch")` removes all spots).
-- If a result includes `warnings` (rotate/perspective or lens correction active), positions are
-  approximate: verify with `get_preview` and adjust.
+- If a result includes `warnings` (perspective correction, lens correction or similar active),
+  positions are approximate: verify with `get_preview` and adjust. A plain `straighten` needs none.
 
 ## Organizing photos (not editing)
 Beyond editing, you can manage the library. These act on the current darkroom photo by default;
@@ -345,8 +346,12 @@ pass `all_selected=true` to act on the whole lighttable selection (see `get_sele
   named modules (e.g. `["color_balance", "exposure"]`) onto the current photo or the selection and
   leave the rest of the target's edit alone. Drawn masks and retouch spots come along; they keep
   their place on same-size frames of a burst, and a `warnings` entry says when the frames differ.
+- `copy_modules(["exposure"])` also copies the source's enabled extra instances of `exposure`
+  (with their masks) as NEW instances on the target; the target's own extra instances are kept.
+  `"exposure:1"` copies just that instance and replaces the target's instance 1; `get_edit` rows
+  carry the `selector` to use.
 - `copy_modules` refuses `rawprepare`/`demosaic`/`colorin`/`colorout`/`gamma` unless
-  `allow_technical=true`, and a source with extra instances of a module; use `copy_edit` for those.
+  `allow_technical=true`.
   With `all_selected=true` check `results` for each photo, then `get_preview` on one of them.
 - To copy "the grade but not the retouch": `get_edit` the source, then name only the grade modules.
 

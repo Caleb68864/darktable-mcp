@@ -274,8 +274,8 @@ darktable otherwise leaves WB at D65 and the frame goes orange).
 | `export_style` | `name`, `directory` | Export a saved style to a `.dtstyle` file to share or back up. |
 | `delete_style` | `name` | Delete a saved style by name. |
 | `copy_edit` | `from_query`, `all_selected=false`, `from_image_id=None`, `from_folder=""` | Copy the full edit from one photo (matched by filename substring) onto the current photo or the whole selection. If several photos match, nothing is changed and the `ambiguous_source` error lists `candidates`; repeat with `from_image_id` or `from_folder`. |
-| `get_edit` | `image_id=None` | Read-only: list the modules in a photo's active edit (the open photo, or any library photo by id): internal and friendly name, instance, enabled, drawn or parametric mask, whether darktable applied it automatically, whether it is technical plumbing, plus `history_end`. Shows what an edit consists of before `copy_modules`. |
-| `copy_modules` | `from_query`, `modules`, `all_selected=false`, `include_masks=true`, `from_image_id=None`, `from_folder=""`, `allow_technical=false` | Copy only the named modules (latest settings, blend settings, and the drawn shapes they use) from one photo onto the open photo or the whole selection, leaving the target's other modules alone: "copy the colour grade, not the crop or retouch". Colliding mask ids are renumbered; differing size or orientation warns. Plumbing modules (`rawprepare`, `demosaic`, `colorin`, `colorout`, `gamma`, `finalscale`) need `allow_technical`; extra module instances are refused. A batch is checked completely before anything is applied and reports each photo. |
+| `get_edit` | `image_id=None` | Read-only: list the modules in a photo's active edit (the open photo, or any library photo by id): internal and friendly name, instance (each extra instance is its own row, with a `selector` such as `exposure:1`), enabled, drawn or parametric mask, whether darktable applied it automatically, whether it is technical plumbing, plus `history_end`. Shows what an edit consists of before `copy_modules`. |
+| `copy_modules` | `from_query`, `modules`, `all_selected=false`, `include_masks=true`, `from_image_id=None`, `from_folder=""`, `allow_technical=false` | Copy only the named modules (latest settings, blend settings, and the drawn shapes they use) from one photo onto the open photo or the whole selection, leaving the target's other modules alone: "copy the colour grade, not the crop or retouch". Colliding mask ids are renumbered; differing size or orientation warns. A bare module name also copies its enabled extra instances (added to the target as new instances, never overwriting the target's own); `exposure:1` copies exactly that instance and replaces the target's instance 1 (see "Copying module instances"). Plumbing modules (`rawprepare`, `demosaic`, `colorin`, `colorout`, `gamma`, `finalscale`) need `allow_technical`. A batch is checked completely before anything is applied and reports each photo. |
 
 ### Preview
 
@@ -314,12 +314,38 @@ position; the server works that out from the sidecar), and `add_module_instance`
 `adjust`, `apply_look` and recipes act on a single instance, the one darktable last used, so do those
 before adding instances.
 
+**Copying module instances.** `copy_modules(["exposure"])` copies the base instance and every enabled extra
+instance (with its mask and label), creating the instances on the target and writing the target's module
+order list like `add_module_instance` does. The rules: the base instance replaces the target's base; an extra
+instance is *added* to the target, keeping its number when the target has no instance with that number and
+taking the next free one otherwise (`source_instance` in the result), so the target's own extra instances are
+never overwritten and copying the same name twice adds the instances twice; `copy_modules(["exposure:1"])`
+copies exactly that instance and replaces the target's instance 1 (creating it when missing), the way to
+refresh an instance; `exposure:0` is the base alone. New instances sit after the module's last instance in
+the target's order. Switched-off extra instances are left behind unless named. Refused with a clear code:
+a target module order other than darktable 5.x's built-in one (`unsupported_order`), `module:N` onto a target
+that has no settings for the base instance (`target_needs_base`), more than 9 instances (`too_many_instances`),
+modules that cannot have instances. Checked with darktable-cli renders of plain.jpg: a source with exposure
++1 EV and instance 1 at -1 EV masked to a circle renders pixel-identical (difference 0) once copied by name
+onto a second photo; onto a target with its own masked instance 1 the copy becomes instance 2 and the render
+is identical to the same edit built natively; `exposure:1` onto that target replaces only its instance 1.
+
 darktable's Lua API cannot draw shapes, so these tools edit a copy of the photo's XMP sidecar and
 load it back into the live session (one undo step in darktable). This needs darktable's "write
 sidecar file for each image" preference left on (the default), and is verified against darktable
 5.6.0's formats — other versions are refused with `unsupported_version` rather than guessed at.
-With rotate-and-perspective or lens correction active, positions are approximate and the tools say
-so in `warnings`.
+Positions follow `straighten`: the rotation it writes (a plain rotation, with or without the automatic
+crop to fit) is part of the coordinate mapping, so a new shape lands where requested and `list_masks`
+and `get_preview(show_masks=true)` report existing shapes where they are drawn after the rotation. Any
+other use of rotate-and-perspective (lens shift, shear, aspect adjustment, a rotation set to more than
+45 degrees, a custom module order) and lens correction, liquify and the like are not modelled: positions
+are approximate and the tools say so in `warnings`. A mask on a module that runs before the rotation
+(for example `hazeremoval` or `denoiseprofile`) is refused while a rotation is active. The mapping is
+derived from darktable's `ashift.c` and was checked with darktable-cli renders (rotations -7 to 10 degrees,
+crop to fit on and off, with and without `crop`, orientations 0, 3, 5, 6 and mirrored ones, JPEG and a raw
+file): a circle requested at (0.3, 0.25) rendered within 1.8 px of that point, its radius within 1.2 %
+(raw: 1.2 px, 1.3 %), an ellipse kept its on-screen angle within 0.6 degrees, and a gradient kept a
+horizontal edge.
 
 ### Organizing
 
@@ -440,8 +466,8 @@ report lag. Instead each call writes one complete `crop` (or `ashift`, "rotate a
 history entry into a copy of the photo's XMP sidecar and loads it back, like the mask tools: one
 undo step, validated first, and (like masks) it needs the "write sidecar file" preference on.
 `straighten` rotates by -10..10 degrees and, by default, crops away the empty corners at the photo's
-own aspect ratio. Existing masks stay on the same picture content after `crop`; after `straighten`
-they shift and `list_masks` is approximate.
+own aspect ratio. Existing masks stay on the same picture content after `crop` and after `straighten`:
+`list_masks` and the mask overlay report them where they are drawn after the rotation.
 
 ### Semantic looks (`apply_look`)
 

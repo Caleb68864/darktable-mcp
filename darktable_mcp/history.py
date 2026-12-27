@@ -84,6 +84,7 @@ def describe_edit(sidecar: masks.Sidecar) -> dict[str, Any]:
         drawn, parametric = _blend_summary(item, shape_ids)
         row: dict[str, Any] = {
             "module": operation, "name": _FRIENDLY.get(operation), "instance": instance,
+            "selector": f"{operation}:{instance}" if instance else operation,
             "enabled": item.enabled, "drawn_mask": drawn, "parametric_mask": parametric,
             "automatic": automatic, "technical": operation in TECHNICAL, "history_item": item.num}
         if automatic:
@@ -103,33 +104,65 @@ def describe_edit(sidecar: masks.Sidecar) -> dict[str, Any]:
 
 # ---- picking what to copy -------------------------------------------------------------------
 
-def select_items(source: masks.Sidecar, operations: list[str], allow_technical: bool = False
-                 ) -> list[masks.HistoryItem]:
-    """The source's newest active entry for each named module, in history order (base instance only)."""
+def parse_spec(spec: str) -> tuple[str, int | None]:
+    """'exposure' -> ('exposure', None): the module with all its enabled instances;
+    'exposure:1' -> ('exposure', 1): that one instance (0 is the base instance)."""
+    operation, separator, number = str(spec).partition(":")
+    if not separator:
+        return operation, None
+    if not number.isdigit() or int(number) > masks.MAX_INSTANCE:
+        raise MaskError("bad_instance", f"'{spec}': after the colon give an instance number from 0 to "
+                        f"{masks.MAX_INSTANCE} (0 = the base instance), e.g. 'exposure:1'")
+    return operation, int(number)
+
+
+def plan_items(source: masks.Sidecar, operations: list[str], allow_technical: bool = False
+               ) -> list[tuple[masks.HistoryItem, bool]]:
+    """What a copy takes from the source: (newest active entry, explicit) pairs in history order.
+
+    A bare module name takes its base instance (even when switched off) and every ENABLED extra
+    instance; switched-off extra instances are left behind. `module:N` takes exactly instance N
+    (even when switched off) and is `explicit`: on the target it replaces instance N.
+    """
     if not operations:
         raise MaskError("no_modules", "name at least one module to copy")
     latest = _latest_entries(source)
-    chosen: list[masks.HistoryItem] = []
-    for operation in operations:
+    chosen: dict[tuple[str, int], tuple[masks.HistoryItem, bool]] = {}
+    for spec in operations:
+        operation, only = parse_spec(spec)
         if operation in TECHNICAL and not allow_technical:
             raise MaskError(
                 "technical_module", f"'{operation}' ({TECHNICAL[operation]}) is tied to one file and is not "
                 "copied between photos by default",
                 hint="Pass allow_technical=true only when both photos come from the same camera and you "
                      "mean it. Nothing was changed.")
-        found = [item for (op, _instance), item in latest.items() if op == operation]
+        found = {instance: item for (op, instance), item in latest.items() if op == operation}
         if not found:
             available = sorted({op for op, _instance in latest} - set(TECHNICAL))
             raise MaskError("module_not_in_source", f"'{operation}' has no entry in the source photo's edit",
                             hint=f"Modules in the source's edit: {available}")
-        if any(item.multi_priority for item in found):
-            raise MaskError(
-                "multiple_instances", f"'{operation}' has extra instances in the source photo; copying "
-                "instances is not supported",
-                hint="darktable orders extra instances through the sidecar's iop order list, and a copied "
-                     "instance was measured to be ignored. Use copy_edit to copy the whole edit.")
-        chosen.extend(found)
-    return sorted(chosen, key=lambda item: item.num)
+        if only is not None:
+            if only not in found:
+                raise MaskError("module_not_in_source", f"'{operation}' has no instance {only} in the source "
+                                "photo's edit", hint=f"Instances of '{operation}' in the source: {sorted(found)}")
+            picks = {only: (found[only], True)}
+        else:
+            picks = {instance: (item, False) for instance, item in found.items()
+                     if instance == 0 or item.enabled}
+        if any(instance for instance in picks) and operation in masks.NO_INSTANCES:
+            raise MaskError("multiple_instances", f"'{operation}' has extra instances in the source photo, "
+                            "which cannot be copied for this module",
+                            hint="Use copy_edit to copy the whole edit.")
+        for instance, (item, explicit) in picks.items():
+            key = (operation, instance)
+            chosen[key] = (item, explicit or (key in chosen and chosen[key][1]))
+    return sorted(chosen.values(), key=lambda pair: pair[0].num)
+
+
+def select_items(source: masks.Sidecar, operations: list[str], allow_technical: bool = False
+                 ) -> list[masks.HistoryItem]:
+    """The source's newest active entries for the named modules, in history order (see `plan_items`)."""
+    return [item for item, _explicit in plan_items(source, operations, allow_technical)]
 
 
 def _forms_or_refuse(sidecar: masks.Sidecar, who: str) -> list[masks.Form]:
@@ -166,7 +199,7 @@ def check_technical_fit(operations: list[str], allow_technical: bool,
     `source` and `target` are (is_raw, width, height). Raw and non-raw photos, or different sensor
     sizes, do not share black levels, demosaicing or profiles.
     """
-    technical = sorted(op for op in operations if op in TECHNICAL)
+    technical = sorted({parse_spec(op)[0] for op in operations} & set(TECHNICAL))
     if technical and allow_technical and source != target:
         raise MaskError("technical_mismatch", f"{technical} describe one file's sensor or profile, and the two "
                         "photos differ in kind or size",
@@ -212,6 +245,65 @@ def _remap_group(form: masks.Form, new_ids: dict[int, int]) -> bytes:
     return points
 
 
+def _place_instances(source: masks.Sidecar, target: masks.Sidecar, picks: list[tuple[masks.HistoryItem, bool]]
+                     ) -> tuple[list[int], list[tuple[str, int]] | None]:
+    """The instance number each picked entry gets on the target, and the target's new module order.
+
+    The base instance (0) always lands on the target's base instance. An extra instance picked by a
+    bare module name is ADDED: it keeps its number when the target has no instance with that number,
+    else it takes the next free one, so the target's own extra instances are never overwritten. A
+    `module:N` pick is explicit and REPLACES the target's instance N (creating it when missing). New
+    instances go into the module order right after the module's previous instance, in the order the
+    source has them. The order is returned (not None) only when instances were created.
+    """
+    numbers = [0] * len(picks)
+    extras = [i for i, (item, _explicit) in enumerate(picks) if item.multi_priority]
+    if not extras:
+        return numbers, None
+    target_latest = _latest_entries(target)
+    order = target.iop_order_list()          # refuses (unsupported_order) a custom or legacy module order
+    try:
+        source_order = source.iop_order_list()
+    except MaskError:
+        source_order = []
+    position = {pair: index for index, pair in enumerate(source_order)}
+    created = False
+    for operation in dict.fromkeys(picks[i][0].operation for i in extras):
+        if not any(op == operation for op, _n in order):
+            raise MaskError("bad_sidecar", f"target photo: '{operation}' is not part of the module order")
+        copies_base = any(item.operation == operation and not item.multi_priority for item, _e in picks)
+        if not copies_base and (operation, 0) not in target_latest:
+            raise MaskError("target_needs_base", f"the target photo has no settings of its own for '{operation}', "
+                            "and its base instance is not part of this copy",
+                            hint=f"Name '{operation}' (all instances) or '{operation}:0' as well, or change the "
+                                 "module on the target first.")
+        mine = sorted((i for i in extras if picks[i][0].operation == operation),
+                      key=lambda i: (position.get((operation, picks[i][0].multi_priority), 10**6),
+                                     picks[i][0].multi_priority))
+        taken = {n for (op, n) in target_latest if op == operation} | {n for op, n in order if op == operation} | {0}
+        wanted = {picks[i][0].multi_priority for i in mine}
+        for i in sorted(mine, key=lambda i: not picks[i][1]):         # explicit picks claim their numbers first
+            item, explicit = picks[i]
+            number = item.multi_priority
+            if not explicit and number in taken:
+                number = max(taken | wanted) + 1
+            if number > masks.MAX_INSTANCE:
+                raise MaskError("too_many_instances", f"the target would need more than {masks.MAX_INSTANCE} "
+                                f"instances of '{operation}'", hint="Remove or reuse some of the target's instances.")
+            numbers[i] = number
+            taken.add(number)
+        previous = None
+        for i in mine:
+            pair = (operation, numbers[i])
+            if pair not in order:
+                anchor = previous if previous in order else None
+                last = max(k for k, entry in enumerate(order) if entry == anchor or (anchor is None and entry[0] == operation))
+                order.insert(last + 1, pair)
+                created = True
+            previous = pair
+    return numbers, order if created else None
+
+
 def copy_modules(source: masks.Sidecar, target: masks.Sidecar, operations: list[str], *,
                  include_masks: bool = True, allow_technical: bool = False,
                  source_geometry: masks.Geometry | None = None,
@@ -220,7 +312,9 @@ def copy_modules(source: masks.Sidecar, target: masks.Sidecar, operations: list[
 
     Raises `MaskError` (and leaves `target` untouched) when a request cannot be honoured.
     """
-    items = select_items(source, operations, allow_technical)
+    picks = plan_items(source, operations, allow_technical)
+    items = [item for item, _explicit in picks]
+    numbers, new_order = _place_instances(source, target, picks)
     source_forms: list[masks.Form] | None = None
     target_forms = _forms_or_refuse(target, "target photo")
 
@@ -286,10 +380,16 @@ def copy_modules(source: masks.Sidecar, target: masks.Sidecar, operations: list[
                         count=form.count, source=form.source, version=form.version) for form in shipped]
     final_forms = [*target_forms, *added]
 
-    replaced = sorted({op for op, _i in _latest_entries(target)} & {item.operation for item in items})
+    on_target = set(_latest_entries(target))
+    replaced = sorted({item.operation for item, number in zip(items, numbers) if (item.operation, number) in on_target})
     copied = []
-    for item, blend, retouch, entry_shapes in plans:
+    for (item, blend, retouch, entry_shapes), number in zip(plans, numbers):
         attributes = masks._entry_attributes(item)
+        if number != item.multi_priority:
+            attributes["multi_priority"] = str(number)
+            if attributes.get("multi_name") == str(item.multi_priority) \
+                    and attributes.get("multi_name_hand_edited") != "1":
+                attributes["multi_name"] = str(number)           # darktable's automatic label follows the number
         group_id = struct.unpack_from("<i", blend, masks._OFF_MASK_ID)[0]
         if group_id in new_ids:
             struct.pack_into("<i", blend, masks._OFF_MASK_ID, new_ids[group_id])
@@ -300,12 +400,15 @@ def copy_modules(source: masks.Sidecar, target: masks.Sidecar, operations: list[
                 attributes["params"] = masks.encode_blob(masks._retouch_pack(rows, tail))
         attributes["blendop_params"] = masks.encode_blob(bytes(blend))
         num = target.append_history(attributes, final_forms)
-        entry = {"module": item.operation, "instance": item.multi_priority, "history_item": num,
-                 "enabled": item.enabled}
+        entry = {"module": item.operation, "instance": number, "history_item": num, "enabled": item.enabled}
+        if number != item.multi_priority:
+            entry["source_instance"] = item.multi_priority
         if entry_shapes:
             entry["shapes"] = sum(1 for form in entry_shapes if not form.is_group)
         copied.append(entry)
 
+    if new_order is not None:
+        target.set_iop_order_list(new_order)
     shapes = sum(1 for form in shipped if not form.is_group)
     warnings = frame_warnings(source_geometry, target_geometry, items, shapes)
     return {"copied": copied, "replaced_on_target": replaced, "shapes_copied": shapes,

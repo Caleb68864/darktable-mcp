@@ -432,7 +432,9 @@ def get_edit(image_id: int | None = None) -> dict[str, Any]:
 
     Returns `history_end` (steps in effect), `history_length` and `undone_steps`, and one row per
     module instance in stack order: `module` (darktable's internal name), `name` (the friendly name
-    other tools accept, when there is one), `instance`, `enabled`, `drawn_mask` and
+    other tools accept, when there is one), `instance` (0 = the base, 1+ = extra instances, each
+    its own row, with its `label`) and `selector` (`exposure` or `exposure:1`, what `copy_modules`
+    takes to copy that instance alone), `enabled`, `drawn_mask` and
     `parametric_mask` (the module is limited to shapes / to a luminance, hue or chroma range;
     `null` when unreadable), `automatic` (darktable applied it by itself, e.g. the scene-referred
     defaults; `preset` names which) and `technical` (pipeline plumbing such as input/output colour
@@ -469,9 +471,19 @@ def copy_modules(from_query: str = "", modules: list[str] | None = None, all_sel
     from_query / from_image_id / from_folder: the photo to copy from, resolved exactly as for
     `copy_edit` (several matches: nothing is changed and `candidates` are listed).
     modules: friendly names (`exposure`, `color_balance`, `filmic`, ...) or darktable internal names
-    (`colorbalancergb`, `retouch`, `crop`, ...); `get_edit` lists what the source has. Only a
-    module's base instance is copied: a source with extra instances of a named module is refused
-    (`multiple_instances`); use `copy_edit` for those.
+    (`colorbalancergb`, `retouch`, `crop`, ...); `get_edit` lists what the source has.
+    Module instances: a bare name (`exposure`) copies the module's base instance and all its ENABLED
+    extra instances (switched-off extras are left behind). The base instance replaces the target's
+    base instance, as for any module. Each extra instance is ADDED to the target as a new instance:
+    it keeps its number if the target has no instance with that number, else it gets the next free
+    one (`source_instance` in the result says what it was); the target's own extra instances are never
+    overwritten, so copying the same bare name twice adds the instances twice. `name:N`
+    (`exposure:1`) copies exactly that one instance (`exposure:0` = the base only) and REPLACES the
+    target's instance N, creating it when the target has none; use it to refresh instances. The
+    instances are placed in the target's module order next to the module's other instances, with
+    their masks. A target with its own order of modules other than darktable 5.x's built-in one
+    is refused (`unsupported_order`), as is a `name:N` copy onto a target without settings for the
+    base instance of that module (`target_needs_base`), and more than 9 instances (`too_many_instances`).
     all_selected: false = the photo open in the darkroom; true = every selected photo (except the
     source). All targets are checked first and nothing is applied if any one is refused; the result
     has one entry per photo in `results`.
@@ -507,9 +519,15 @@ def copy_modules(from_query: str = "", modules: list[str] | None = None, all_sel
         return {"ok": False, "error": "bad_modules", "message": "modules must be a list of 1 to 40 module names"}
     operations: list[str] = []
     for module in modules:
-        operation, error = _operation(module)
+        name, colon, number = module.partition(":") if isinstance(module, str) else (module, "", "")
+        operation, error = _operation(name)
         if error:
             return error
+        if colon:
+            if not number.strip().isdigit() or int(number) > masks.MAX_INSTANCE:
+                return {"ok": False, "error": "bad_instance", "message": f"'{module}': after the colon give an "
+                        f"instance number from 0 to {masks.MAX_INSTANCE} (0 = the base instance), e.g. 'exposure:1'"}
+            operation = f"{operation}:{int(number)}"
         if operation not in operations:
             operations.append(operation)
     for name, value in (("all_selected", all_selected), ("include_masks", include_masks),
@@ -1320,8 +1338,10 @@ def straighten(degrees: float, crop_to_fit: bool = True) -> dict[str, Any]:
     keeping the photo's aspect ratio (the picture gets slightly tighter). false keeps the whole
     rotated frame with empty (black) corners.
     Rotation is done by darktable's "rotate and perspective" module; a photo that already has
-    perspective correction is refused. Mask positions (`add_mask`, `retouch`) are only approximate
-    afterwards — straighten first, then place masks.
+    perspective correction is refused. Mask positions follow the rotation exactly: `add_mask` and
+    `retouch` take positions on the straightened picture (as `get_preview` shows it), and shapes
+    placed before the straighten are reported by `list_masks` where they are now drawn. Only a
+    custom module order, which the tool then reports in `warnings`, makes positions approximate.
     """
     if not isinstance(crop_to_fit, bool):
         return {"ok": False, "error": "bad_flag", "message": "crop_to_fit must be a boolean"}
