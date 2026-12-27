@@ -2331,8 +2331,16 @@ def add_mask(module: str, shapes: list[dict], invert: bool = False, replace: boo
       The line passes through (x, y); the mask fades out towards `rotation` (0 = right,
       90 = down, 180 = left, 270 = up). 90 covers everything above the line (a sky);
       270 covers everything below it (a foreground).
-    Optional on every shape: "feather" (soft edge width, default 0.02), "opacity" (0..1) and
-    "combine" ("union" default, "intersection", "difference", "exclusion") for the 2nd+ shape.
+    - {"type": "brush", "points": [[x, y], [x, y], ...], "width": 0.04, "hardness": 0.6}
+      A painted stroke: an OPEN line through the 2+ points, `width` wide (fraction of the photo's
+      width), curved smoothly through them (`"smooth": false` for straight segments). `hardness`
+      (0.05..1) is the share of the width that is fully covered; the rest fades out, so 0.3 is a
+      soft brush and 1 a hard edge (a brush has no "feather"). Use it for thin or winding things a
+      polygon handles badly: a hairline, a river, a road, a horizon band, a branch, dodging along
+      an edge.
+    Optional on every shape: "feather" (soft edge width, default 0.02; not for a brush), "opacity"
+    (0..1) and "combine" ("union" default, "intersection", "difference", "exclusion") for the 2nd+
+    shape. To adjust one shape later use `edit_mask` instead of redrawing the whole mask.
 
     `module` is the module to restrict, e.g. "exposure", "color_balance", "shadows_highlights"
     (darktable's internal names also work). The module must already be part of the edit: set one
@@ -2352,6 +2360,46 @@ def add_mask(module: str, shapes: list[dict], invert: bool = False, replace: boo
         return error
     return _sidecar_edit(lambda sidecar, geometry: masks.add_mask(
         sidecar, operation, shapes, geometry, invert=invert, replace_existing=replace, instance=instance))
+
+
+@mcp.tool()
+def edit_mask(module: str, shape_id: int, changes: dict | None = None, move: list[float] | None = None,
+              scale: float | None = None, remove: bool = False, instance: int = 0) -> dict[str, Any]:
+    """Adjust or remove ONE shape of a mask without redrawing the rest: nudge it, resize it, soften
+    its edge, or delete it. Use it after `get_preview(show_masks=true)` shows a shape slightly off.
+
+    module / instance: whose mask (as for `add_mask`); module "retouch" edits a retouch spot.
+    shape_id: the shape's `id` from `list_masks` (it stays the same after an edit).
+    move: [dx, dy] to shift the shape, in the same 0..1 preview fractions as positions
+    ([0.02, 0] = 2% of the width to the right, [0, -0.05] = 5% of the height up). A heal/clone
+    spot's source moves with it.
+    scale: a factor on the shape's size about its centre (1.2 = 20% larger, 0.8 = smaller): radius,
+    ellipse radii, brush width, and the spread of polygon/brush points. Not for gradients.
+    changes: new values for the shape's own keys, exactly as `list_masks` reports them and `add_mask`
+    accepts them, e.g. {"radius": 0.12}, {"x": 0.4, "y": 0.3}, {"feather": 0.08}, {"rotation": 30},
+    {"softness": 0.2}, {"points": [[...]]}, {"width": 0.05, "hardness": 0.3}, {"opacity": 0.6},
+    {"combine": "difference"}; for a heal/clone spot also {"source_x": .., "source_y": ..}.
+    `move` and `scale` are applied first, then `changes`. The shape's type cannot change.
+    remove=true: delete just this shape (no other arguments); removing the last shape removes the
+    mask, as `clear_mask(kind="drawn")` does. For retouch it removes that one spot.
+
+    Every coordinate must stay inside the photo afterwards. A retouch spot's mode, blur radius and
+    fill cannot be changed here: remove the spot and add it again with `retouch`. The reply has the
+    shape as it is now; check with `get_preview(show_masks=true)`.
+    """
+    operation, error = _operation(module)
+    if error:
+        return error
+    error = _bad_instance(instance)
+    if error:
+        return error
+    if isinstance(shape_id, bool) or not isinstance(shape_id, int):
+        return {"ok": False, "error": "bad_shape_id", "message": "shape_id must be an integer id from list_masks"}
+    if not isinstance(remove, bool):
+        return {"ok": False, "error": "bad_flag", "message": "remove must be true or false"}
+    return _sidecar_edit(lambda sidecar, geometry: masks.edit_mask(
+        sidecar, operation, shape_id, geometry, changes=changes, move=move, scale=scale, remove=remove,
+        instance=instance))
 
 
 @mcp.tool()
@@ -2381,7 +2429,9 @@ def list_masks() -> dict[str, Any]:
     `add_mask` uses), its `blend` settings (opacity, blend mode, mask mode, mask refinement) and
     its `parametric` ranges (channel, low, high, soft; a hue range with low > high wraps). Every
     entry has an `instance` number (0 = the module itself; extra instances from `add_module_instance`
-    are always listed, with their `name`). A polygon reports `smooth` (true = curved outline)."""
+    are always listed, with their `name`). A polygon reports `smooth` (true = curved outline). Each
+    shape has an `id` (pass it to `edit_mask` to move, resize or remove just that shape), its
+    `feather` (or a brush's `width` / `hardness`), `opacity` and `combine`."""
     return _sidecar_edit(masks.list_masks, write=False)
 
 
@@ -2393,7 +2443,9 @@ def retouch(spots: list[dict], replace: bool = False) -> dict[str, Any]:
     sizes as fractions of its width) plus a mode:
     - {"x": 0.42, "y": 0.31, "radius": 0.015, "mode": "heal"}
     - {"x": .., "y": .., "radius": .., "mode": "clone", "source_x": 0.5, "source_y": 0.3}
-    - {"type": "ellipse" | "polygon", ...} work too (not gradient).
+    - {"type": "ellipse" | "polygon" | "brush", ...} work too (not gradient); a brush stroke suits
+      a wire, a scratch or a stray hair. Polygon and brush heal/clone spots need source_x/source_y.
+    Move, resize or delete a single spot later with `edit_mask("retouch", shape_id, ...)`.
     Modes: "heal" (default; copies texture from the source and blends tone and color to match
     the surroundings — best for skin, sky, dust), "clone" (exact copy of the source area),
     "blur" (softens; optional "blur_radius" 0.1-200), "fill" (flat fill; optional

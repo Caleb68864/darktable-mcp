@@ -307,7 +307,7 @@ def test_clone_spots_report_their_source_for_every_shape(geometry):
 
 def test_describe_form_keeps_its_existing_keys():
     info = _describe({"type": "circle", "x": 0.25, "y": 0.375, "radius": 0.05}, masks.Geometry(1200, 800))
-    assert set(info) == {"id", "name", "type", "x", "y", "radius"}
+    assert set(info) == {"id", "name", "type", "x", "y", "radius", "feather"}
     info = _describe({"type": "gradient", "x": 0.5, "y": 0.4}, masks.Geometry(1200, 800))
     assert {"x", "y"} <= set(info)
     assert masks.describe_form(masks.Form(3, masks.TYPE_CIRCLE, "c", b"", 1), None)["type"] == "circle"

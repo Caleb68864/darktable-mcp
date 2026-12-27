@@ -262,6 +262,40 @@ def _shape_outline(shape: dict[str, Any], mapper: _Mapper, image: Image.Image
         if shape.get("smooth") is True:
             points = _smooth_outline(points)
         return points, True, centre
+    if kind == "brush":
+        raw = shape.get("points")
+        if not isinstance(raw, list) or len(raw) < 2:
+            return None
+        points = [mapper.point(float(px), float(py)) for px, py in raw]
+        middle = points[len(points) // 2]
+        if shape.get("smooth") is True and len(points) > 2:
+            # the open Catmull-Rom line through the nodes, ends mirrored (as darktable's brush does)
+            padded = [(2 * points[0][0] - points[1][0], 2 * points[0][1] - points[1][1]), *points,
+                      (2 * points[-1][0] - points[-2][0], 2 * points[-1][1] - points[-2][1])]
+            sampled = []
+            for k in range(1, len(padded) - 2):
+                before, p0, p1, after = padded[k - 1], padded[k], padded[k + 1], padded[k + 2]
+                c1 = (p0[0] + (p1[0] - before[0]) / 6, p0[1] + (p1[1] - before[1]) / 6)
+                c2 = (p1[0] + (p0[0] - after[0]) / 6, p1[1] + (p0[1] - after[1]) / 6)
+                for step in range(12):
+                    t = step / 12
+                    a, b, c, d = (1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t * t * (1 - t), t ** 3
+                    sampled.append((a * p0[0] + b * c1[0] + c * c2[0] + d * p1[0],
+                                    a * p0[1] + b * c1[1] + c * c2[1] + d * p1[1]))
+            points = sampled + [points[-1]]
+        # Outline the stroke: the centre line offset by half the width on both sides.
+        half = (_number(shape, "width") or 0.0) * mapper.sx / 2
+        if half >= 1.5:
+            left, right = [], []
+            for i, (px, py) in enumerate(points):
+                ax, ay = points[max(i - 1, 0)]
+                bx, by = points[min(i + 1, len(points) - 1)]
+                length = math.hypot(bx - ax, by - ay) or 1.0
+                nx, ny = -(by - ay) / length, (bx - ax) / length
+                left.append((px + nx * half, py + ny * half))
+                right.append((px - nx * half, py - ny * half))
+            return left + right[::-1], True, middle
+        return points, False, middle
     if kind == "gradient":
         rotation = _number(shape, "rotation")
         if None in (x, y, rotation):

@@ -55,9 +55,15 @@ build on it.
    The control now acts only inside the shape (`invert=true`: only outside).
 6. Confirm placement: `get_preview(show_masks=true, grid=true)`. The outline is labelled with the
    module name and must sit on the target with its edges where you meant them. If it is off,
-   re-issue with the corrected numbers and `replace=true`:
+   adjust that one shape: `list_masks()` gives its `id`, then
+   `edit_mask("exposure", 1700000001, move=[0.02, -0.01], scale=1.15)` shifts it 2% right and 1% up and
+   makes it 15% larger; `edit_mask("exposure", 1700000001, changes={"feather": 0.08})` softens its edge;
+   `edit_mask("exposure", 1700000001, remove=true)` deletes just that shape. To start over instead,
+   re-issue with `replace=true`:
    `add_mask("exposure", [{"type": "circle", "x": 0.5, "y": 0.675, "radius": 0.12}], replace=true)`.
    Without `replace=true` the new shape is ADDED to the old one.
+   Thin or winding targets (a hairline, a river, a road, the rim of a face): a brush stroke,
+   `add_mask("exposure", [{"type": "brush", "points": [[0.2, 0.5], [0.4, 0.45], [0.6, 0.5]], "width": 0.05, "hardness": 0.4}])`.
 7. Judge the effect: `get_preview()` then `compare_preview()` (before left, after right;
    `region=[x0, y0, x1, y1]` zooms both halves; the default `against="original"` needs darktable-cli).
    The change should be visible but the mask edge, a halo or a "cut-out" look should not.
@@ -203,8 +209,10 @@ first.
 4. Check: `get_preview(show_masks=true, region=[0.2, 0.3, 0.4, 0.5])`. Each spot shows a circle, a cross
    at its source and a line between them: the circle covers the blemish, the cross sits on clean skin.
    Then `get_preview(region=[0.2, 0.3, 0.4, 0.5])` without overlays: no smear, no repeated texture.
-5. Fixing one spot: there is no per-spot removal. `clear_mask("retouch")` removes ALL spots. Re-issue
-   the whole list of spots you keep with `retouch(kept_spots, replace=true)`, or `restore_checkpoint("before retouch")`.
+5. Fixing one spot: `list_masks()` gives each spot's `id`. `edit_mask("retouch", 1700000002, move=[0.005, 0])`
+   nudges it (its source moves along), `edit_mask("retouch", 1700000002, changes={"source_x": 0.45, "source_y": 0.3})`
+   picks a cleaner source, `edit_mask("retouch", 1700000002, remove=true)` deletes that one spot.
+   `clear_mask("retouch")` removes ALL spots.
 6. Choosing the mode:
    - `heal`: copies texture from the source and matches tone and colour to the surroundings. Skin, sky, dust.
    - `clone`: an exact copy. Hair, fabric, patterns, hard edges where heal would blur the tone.
