@@ -235,7 +235,7 @@ right controls.
 
 ## Tools reference
 
-The server exposes **68 tools**. All editing/organizing tools act on the photo currently open in
+The server exposes **69 tools**. All editing/organizing tools act on the photo currently open in
 the darkroom by default; those noted below accept `all_selected=true` to act on the entire
 lighttable selection instead.
 
@@ -288,6 +288,7 @@ darktable otherwise leaves WB at D65 and the frame goes orange).
 |---|---|---|
 | `get_preview` | `max_size=1024`, `grid=false`, `region=null`, `show_masks=false` | Render the current darkroom edit to a JPEG (long edge capped at `max_size`, 64–4096) so Claude can **see** the result. Aids for placing masks and retouch spots: `grid` overlays a labelled coordinate grid, `region=[x0, y0, x1, y1]` returns an enlarged crop (grid labels stay in full-photo coordinates), `show_masks` outlines existing masks and retouch spots by module name. |
 | `compare_preview` | `against="original"`, `max_size=1024`, `layout="side_by_side"`, `region=null`, `checkpoint=""` | One image with two labelled halves: the reference ("BEFORE") and the current edit ("AFTER"). `against="original"` is the photo with no edits, rendered by a separate `darktable-cli` process with its own throw-away config and in-memory library, so the live edit, the open photo and the library are untouched; `against="checkpoint"` uses a state saved by `mark_checkpoint` (`checkpoint` names it, empty = latest). `max_size` is the long edge of each half (64–2048); `layout` is `side_by_side` or `stacked`; `region` zooms both halves into the same area. |
+| `measure_photo` | `points=None`, `regions=None` | Numbers for the current edit: luminance percentiles and histogram, clipped highlights/shadows, plain-language findings, and the luminance, hue and chroma at chosen points or inside regions, in the units `add_parametric_mask` takes. |
 | `mark_checkpoint` | `name=""` | Save the open photo's current edit (a copy of its XMP sidecar, kept in a temp folder owned by the server) so an experiment can be undone. The last 10 per photo are kept; the result lists them. |
 | `restore_checkpoint` | `name=""` | Put the open photo's edit back to a checkpoint (empty = the latest), as one undoable step in darktable. |
 

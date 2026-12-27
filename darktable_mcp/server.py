@@ -702,6 +702,53 @@ def get_preview(max_size: int = 1024, grid: bool = False, region: list[float] | 
     return Image(data=_annotated_preview(max_size, grid, box, modules), format="jpeg")
 
 
+@mcp.tool()
+def measure_photo(points: list[list[float]] | None = None,
+                  regions: list[list[float]] | None = None) -> dict[str, Any]:
+    """Measure the open photo's current edit in numbers: how bright it is, what is clipped, and the
+    brightness and colour at chosen places. Use it to decide and to verify instead of judging a
+    small preview by eye, and to get exact values for `add_parametric_mask`.
+
+    Always returned, for the whole picture (`overall`):
+    - `luminance`: mean and percentiles p1..p99 on the 0-100 scale (0 black, ~46 mid grey, 100 white);
+      p50 is the median, p1 / p99 the darkest / brightest tones present.
+    - `histogram_pct`: share of the picture in each tenth of that scale (10 numbers, dark to bright).
+    - `clipped_highlights_pct` / `clipped_shadows_pct`: share of pixels blown to white in at least one
+      channel / crushed to black.
+    - `average_colour`, and `assessment`: plain findings such as "highlights are clipped in 3.1% of the
+      picture" or "dark overall" (empty when nothing stands out).
+    points: [[x, y], ...] (preview fractions, as for `add_mask`; up to 30). Each returns the `rgb`
+    there (average of a small patch) with its `luminance` (0-100), `hue` (colour-wheel degrees; null
+    for a neutral grey) and `chroma` (0-100).
+    regions: [[x0, y0, x1, y1], ...] (up to 12). Each returns luminance mean / p5 / p50 / p95, clipping,
+    the average colour, and `hue_range` (low, high: where about 90% of its coloured pixels sit).
+
+    luminance, hue and chroma are in the units `add_parametric_mask` takes: to select "tones like this
+    sky", measure a region on it and pass its p5..p95 as the luminance range, or its `hue_range`
+    low..high as the hue range. They are read from the finished picture, so they match what a module
+    sees only roughly when a strong tone curve or colour grade runs after it; check with
+    `get_preview`. Typical uses: before/after numbers for an exposure change, checking that
+    highlights are not clipped before export, comparing a face's brightness across photos of a set.
+    """
+    import io
+    from PIL import Image as PILImage
+
+    from . import measure
+
+    try:
+        spots = measure.validate_points(points)
+        boxes = measure.validate_regions(regions)
+    except ValueError as exc:
+        return {"ok": False, "error": "bad_request", "message": str(exc)}
+    try:
+        image = PILImage.open(io.BytesIO(_render_preview(1024)))
+        result = measure.measure(image, spots, boxes)
+        result["measured_at"] = {"width": image.width, "height": image.height}
+        return {"ok": True, "result": result}
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+
+
 def _render_preview(size: int) -> bytes:
     """Ask darktable for a JPEG of the current edit, `size` px on the long edge."""
     fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="dtmcp_preview_")
