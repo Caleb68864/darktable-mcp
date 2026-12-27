@@ -6,6 +6,7 @@ import functools
 import inspect
 import os
 import re
+import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP, Image
 
+from . import compare
 from . import config as config_module
 from . import controls
 from . import masks
@@ -482,6 +484,194 @@ def _annotated_preview(max_size: int, grid: bool, box: overlay.Region | None,
     out = io.BytesIO()
     picture.save(out, format="JPEG", quality=90)
     return out.getvalue()
+
+
+# -- before/after comparison and checkpoints ------------------------------
+
+_CHECKPOINTS = compare.CheckpointStore()
+_AGAINST = ("original", "checkpoint")
+MAX_COMPARE_SIZE = 2048
+
+
+def _open_photo() -> dict[str, Any]:
+    """The photo open in the darkroom (id, path, filename, ...); raises RuntimeError if none."""
+    try:
+        reply = bridge.call("get_current_image")
+    except DarktableError as exc:
+        hint = getattr(exc, "hint", "")
+        raise RuntimeError(f"{exc}{(' — ' + hint) if hint else ''}") from exc
+    image = reply.get("image") if isinstance(reply, dict) else None
+    if not isinstance(image, dict) or reply.get("error"):
+        raise RuntimeError("no photo is open in the darkroom; call open_in_darkroom first")
+    return image
+
+
+def _render_headless_image(photo: dict[str, Any], size: int, xmp: Path | None):
+    """Render the photo's file with darktable-cli in its own private config and an in-memory
+    library, so the live session, its library and its sidecar are never touched. `xmp` is the
+    edit to apply; None renders the file with no edit at all (darktable's default rendering)."""
+    from PIL import Image as PILImage
+    from . import headless
+
+    source = Path(str(photo.get("path") or "")) / str(photo.get("filename") or "")
+    # a folder of its own: darktable-cli does not overwrite an existing output file (it writes a
+    # "_01" copy next to it instead), so the output name must be free
+    folder = tempfile.mkdtemp(prefix="dtmcp_before_")
+    tmp = os.path.join(folder, "before.jpg")
+    try:
+        if xmp is None:
+            # darktable-cli applies the sidecar lying next to the photo (the live edit!) unless it
+            # is given an XMP of its own, and an XMP with an empty history gives the plain default
+            xmp = Path(folder) / "blank.xmp"
+            xmp.write_text(compare.BLANK_XMP, encoding="utf-8")
+        # quality 88 is what the live preview export uses (dtmcp.lua _export_preview), so both
+        # halves carry the same JPEG noise and differ only where the edit does
+        headless.render(source, tmp, xmp=xmp, max_size=size, quality=88, timeout=180)
+        picture = PILImage.open(tmp)
+        picture.load()
+        return picture
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"cannot render the before image: {exc}") from exc
+    except headless.RenderError as exc:
+        raise RuntimeError(f"darktable-cli failed to render the before image: {exc} {exc.output}".strip()) from exc
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@mcp.tool()
+def compare_preview(against: str = "original", max_size: int = 1024, layout: str = "side_by_side",
+                    region: list[float] | None = None, checkpoint: str = "") -> Image:
+    """See "before" and "after" in ONE image: the reference on the left, the current edit on the
+    right, each under a label ("BEFORE ..." / "AFTER ..."). Use it to judge whether an edit helped.
+
+    `against` chooses the "before":
+    - "original": the photo with no edits at all, as darktable renders it by default. It is rendered
+      by a separate darktable-cli process, so your live edit, the open photo and the library are
+      not touched. Needs darktable-cli (set DARKTABLE_BIN_DIR if it is not on PATH). Tone and
+      colour match what darktable shows; fine detail can differ slightly from the live render.
+    - "checkpoint": the state saved by `mark_checkpoint` (the one called `checkpoint`, or the most
+      recent when that is empty).
+    `max_size` is the long edge of EACH half (64-2048, default 1024), so the image is about twice
+    as wide (or, for layout="stacked", twice as tall). `layout`: "side_by_side" or "stacked"
+    (before above after; better for wide panoramas). `region=[x0, y0, x1, y1]` (fractions of the
+    photo, each side at least 0.02) zooms both halves into the same area, as in `get_preview`; if
+    the edit crops the photo, the fractions apply to each half's own framing.
+    Rendering the "after" briefly steps out of the darkroom, like `get_preview`. Raises a clear
+    error if darktable is not running, no photo is open or there is nothing to compare against.
+    """
+    import io
+    from PIL import Image as PILImage
+
+    if _bad_int(max_size, "max_size", 64, MAX_COMPARE_SIZE, clamp=True):
+        raise ValueError("max_size must be an integer")
+    max_size = max(64, min(max_size, MAX_COMPARE_SIZE))
+    if against not in _AGAINST:
+        raise ValueError(f"against must be one of: {', '.join(_AGAINST)}")
+    if layout not in compare.LAYOUTS:
+        raise ValueError(f"layout must be one of: {', '.join(compare.LAYOUTS)}")
+    box = overlay.validate_region(region) if region is not None else None
+    try:
+        wanted = compare.clean_name(checkpoint)
+    except compare.CheckpointError as exc:
+        raise ValueError(str(exc)) from exc
+
+    photo = _open_photo()
+    xmp = None
+    before_label = "BEFORE: original (no edits)"
+    if against == "checkpoint":
+        try:
+            entry = _CHECKPOINTS.find(int(photo.get("id") or 0), wanted)
+        except compare.CheckpointError as exc:
+            raise RuntimeError(str(exc)) from exc
+        if not entry.path.is_file():
+            raise RuntimeError(f"checkpoint {entry.name!r} is no longer on disk; mark it again")
+        xmp, before_label = entry.path, f"BEFORE: checkpoint '{entry.name}'"
+
+    region_box = box or overlay.FULL
+    size = overlay.render_size_for(region_box, max_size) if box else max_size
+    after = PILImage.open(io.BytesIO(_render_preview(size)))
+    after.load()
+    if box:
+        better = overlay.corrected_render_size(region_box, max_size, *after.size)
+        if better > max(after.size) * 1.1 and max(after.size) >= size * 0.95:
+            size = better
+            after = PILImage.open(io.BytesIO(_render_preview(size)))  # the aspect needed more pixels
+            after.load()
+    before = _render_headless_image(photo, size, xmp)
+    if box:
+        before, after = (overlay.crop_region(picture, region_box, max_size) for picture in (before, after))
+    image = compare.compose(before, after, before_label, "AFTER: current edit", layout)
+    out = io.BytesIO()
+    # a higher quality and full-resolution colour than get_preview: this is a second JPEG
+    # generation, and chroma smearing around saturated edges would read as a difference
+    image.convert("RGB").save(out, format="JPEG", quality=95, subsampling=0)
+    return Image(data=out.getvalue(), format="jpeg")
+
+
+def _checkpoint_list(image_id: int) -> list[dict[str, Any]]:
+    return [entry.summary() for entry in _CHECKPOINTS.list(image_id)]
+
+
+@mcp.tool()
+def mark_checkpoint(name: str = "") -> dict[str, Any]:
+    """Save the current edit of the open photo so you can try something and come back to it.
+
+    Give it a short `name` ("before masks", "warm"), or leave it empty for "checkpoint N". Marking
+    a name that exists replaces it. The last 10 checkpoints per photo are kept (the oldest is dropped
+    first) until this server stops. Returns the photo's checkpoints, oldest first. Use
+    `restore_checkpoint` to go back and `compare_preview(against="checkpoint")` to see the
+    difference. Like `get_preview`, this briefly steps out of the darkroom to save the edit.
+    Checkpoints are the way back: darktable's own undo is cleared whenever the darkroom is left
+    (every `get_preview`, `add_mask` and similar call), so there is no step-by-step undo.
+    """
+    try:
+        name = compare.clean_name(name)
+    except compare.CheckpointError as exc:
+        return {"ok": False, "error": "bad_name", "message": str(exc)}
+    try:
+        info = bridge.call("sidecar_info", timeout=90)
+        if not isinstance(info, dict) or info.get("error"):
+            message = info.get("error") if isinstance(info, dict) else "unexpected reply from darktable"
+            return {"ok": False, "error": "darktable_error", "message": message}
+        sidecar_path = Path(str(info.get("sidecar", "")))
+        if not sidecar_path.is_file():
+            return {"ok": False, "error": "no_sidecar", "message": f"no XMP sidecar found at {sidecar_path}",
+                    "hint": "Checkpoints are saved through the sidecar. In darktable preferences > storage, set "
+                            "'write sidecar file for each image' to 'on import' or 'after edit'."}
+        image_id = int(info.get("id") or 0)
+        entry = _CHECKPOINTS.save(image_id, name, sidecar_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+    return {"ok": True, "result": {"saved": entry.name, "image": info.get("filename"),
+                                   "checkpoints": _checkpoint_list(image_id)}}
+
+
+@mcp.tool()
+def restore_checkpoint(name: str = "") -> dict[str, Any]:
+    """Put the open photo's edit back to a checkpoint saved with `mark_checkpoint`.
+
+    `name` picks the checkpoint; empty restores the most recent one. The photo's whole edit is
+    replaced by the saved one (one undoable step in darktable) and the checkpoint stays available,
+    so you can restore it again after more experiments. Edits made since are lost, so mark a new
+    checkpoint first if you may want them back. Rating, labels, tags and metadata text are not
+    part of the edit and stay as they are now. Call `get_preview` afterwards to see the result.
+    """
+    try:
+        name = compare.clean_name(name)
+        photo = _open_photo()
+        entry = _CHECKPOINTS.find(int(photo.get("id") or 0), name)
+        if not entry.path.is_file():
+            return {"ok": False, "error": "checkpoint_missing",
+                    "message": f"checkpoint {entry.name!r} is no longer on disk; it cannot be restored"}
+        applied = bridge.call("restore_edit", entry.path.as_posix(), timeout=90)
+        if isinstance(applied, dict) and applied.get("error"):
+            return {"ok": False, "error": "darktable_error", "message": applied["error"]}
+    except compare.CheckpointError as exc:
+        return {"ok": False, "error": "bad_checkpoint", "message": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+    return {"ok": True, "result": {"restored": entry.name, "image": photo.get("filename"),
+                                   "checkpoints": _checkpoint_list(int(photo.get("id") or 0))}}
 
 
 @mcp.tool()

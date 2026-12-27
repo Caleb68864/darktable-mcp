@@ -151,6 +151,13 @@ fine-tuning.
 - `get_preview` renders the current edit to an image you can actually look at. Use it to close the
   loop: make a change, call `get_preview`, judge it, then decide the next nudge — rather than
   editing blind. Especially call it before telling the user something looks a certain way.
+- To judge whether an edit helped, look at `compare_preview` (left: before, right: after) instead
+  of remembering the old picture. `against="original"` shows the untouched photo; zoom both halves
+  with `region=[x0, y0, x1, y1]` to check a detail.
+- Before a risky experiment (a strong look, a big mask) call `mark_checkpoint("name")`. If the
+  result is worse, `restore_checkpoint("name")` puts the edit back; `compare_preview(
+  against="checkpoint")` shows what changed since. There is no step-by-step undo: checkpoints are
+  the way back, so mark one before you start rather than after it goes wrong.
 
 ## Local edits: masks and retouch
 Coordinates are fractions of the image `get_preview` returns: x 0 = left, 1 = right; y 0 = top,

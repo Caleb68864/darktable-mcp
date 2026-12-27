@@ -50,6 +50,67 @@ dtmcp._encode = encode
 dtmcp._OBJECT = dtmcp._OBJECT or {}
 function dtmcp._object(t) return setmetatable(t or {}, dtmcp._OBJECT) end
 
+-- ---- darktable events (diagnostics) --------------------------------------
+-- darktable raises events when a view switch completes, an image finishes loading in the
+-- darkroom, its history is written and the preview pixelpipe finishes. dtmcp.events() counts
+-- them, starting at its first call (registering is skipped until then so a normal session pays
+-- nothing). The waits in this file deliberately do NOT use them: measured live on darktable 5.6.0
+-- (get_preview, add_mask, retouch sequences), waiting for these events was no faster than the fixed
+-- sleeps (on a raw it was slower) and no more reliable. The counters are for diagnosing a stuck
+-- pipeline: call twice and see which ones move.
+-- The counters live in a persistent global, so a reload of this file keeps them, and registering is
+-- idempotent: darktable raises an error when an id is registered twice, so a previous
+-- registration is destroyed first and a reload with the same EVENTS_VERSION does nothing.
+
+darktable_mcp_events = darktable_mcp_events or { n = {}, retries = 0, seq = 0, last = {} }
+
+local EVENTS_VERSION = 1  -- bump when the callbacks below change: re-registers on the next call
+local WATCHED_EVENTS = {
+  pipe = "pixelpipe-processing-complete",       -- the preview pixelpipe finished a run
+  loaded = "darkroom-image-loaded",             -- (clean=true) an image is fully loaded in the darkroom
+  history = "darkroom-image-history-changed",   -- leaving the darkroom wrote the history
+  view = "view-changed",                        -- a view switch completed (new view fully entered)
+}
+
+local function event_handler(kind)
+  return function(_, clean)
+    local E = darktable_mcp_events
+    -- darktable re-raises "loaded" with clean=false every few ms while the pipes are busy
+    if kind == "loaded" and not clean then E.retries = E.retries + 1; return end
+    E.n[kind] = (E.n[kind] or 0) + 1
+    E.seq = E.seq + 1
+    E.last[kind] = E.seq
+  end
+end
+
+function dtmcp._register_events()
+  local E = darktable_mcp_events
+  if E.version == EVENTS_VERSION and E.live then return true end
+  E.live = false
+  local failed
+  for kind, name in pairs(WATCHED_EVENTS) do
+    local id = "dtmcp_" .. kind
+    pcall(dt.destroy_event, id, name)
+    local ok, err = pcall(dt.register_event, id, name, event_handler(kind))
+    if not ok then failed = name .. ": " .. tostring(err) end
+  end
+  E.version, E.live, E.error = EVENTS_VERSION, failed == nil, failed
+  return E.live
+end
+
+-- Event counters since the first call: counts per kind (pipe, loaded, history, view), the number of
+-- times darktable retried loading an image because its pipes were busy, and a sequence number per
+-- kind giving the order in which the kinds last fired. Callbacks only run while a Lua call is
+-- yielding, so counters can lag a few ms behind what darktable has done.
+function dtmcp.events()
+  pcall(dtmcp._register_events)
+  local E = darktable_mcp_events
+  return encode(dtmcp._object({
+    live = E.live, error = E.error, version = E.version, counts = dtmcp._object(E.n),
+    load_retries = E.retries, last = dtmcp._object(E.last),
+  }))
+end
+
 -- Wait until the darkroom is active and its pixelpipe is ready (a slider reads a real number,
 -- not nan). Breaks as soon as ready, so it adds negligible latency when already warm. This is the
 -- guard against the async races: view switching and post-reset re-rendering both take a moment.
@@ -940,6 +1001,35 @@ function dtmcp.apply_sidecar(path)
   return dtmcp._with_flushed_history(img, function()
     local applied = img:apply_sidecar(path)
     if not applied then return encode({ error = "darktable could not read the sidecar: " .. path }) end
+    return encode({ applied = img.filename })
+  end)
+end
+
+-- Go back to a saved edit: like apply_sidecar, but the photo's rating, colour labels, tags and
+-- text metadata are kept as they are now. The sidecar carries those too, so loading it would
+-- otherwise put them back to what they were when it was saved.
+function dtmcp.restore_edit(path)
+  local img = current_image()
+  if not img then return encode({ error = "no image open in the darkroom" }) end
+  if not path or path == "" then return encode({ error = "path required" }) end
+  return dtmcp._with_flushed_history(img, function()
+    local keep = { rating = img.rating, labels = {}, text = {}, tags = {} }
+    for color in pairs(COLOR_LABELS) do keep.labels[color] = img[color] and true or false end
+    for field in pairs(META_FIELDS) do keep.text[field] = img[field] end
+    for _, tag in ipairs(img:get_tags()) do keep.tags[tag.name] = tag end
+    local applied = img:apply_sidecar(path)
+    if not applied then return encode({ error = "darktable could not read the sidecar: " .. path }) end
+    img.rating = keep.rating
+    for color, on in pairs(keep.labels) do img[color] = on end
+    for field, value in pairs(keep.text) do img[field] = value or "" end
+    local now = {}
+    for _, tag in ipairs(img:get_tags()) do now[tag.name] = tag end
+    for name, tag in pairs(now) do   -- tags the saved sidecar brought back
+      if not keep.tags[name] and name:sub(1, 10) ~= "darktable|" then img:detach_tag(tag) end
+    end
+    for name, tag in pairs(keep.tags) do   -- tags the saved sidecar did not have
+      if not now[name] and name:sub(1, 10) ~= "darktable|" then img:attach_tag(tag) end
+    end
     return encode({ applied = img.filename })
   end)
 end
