@@ -1060,8 +1060,56 @@ def list_collection(limit: int = 100) -> dict[str, Any]:
 
 @mcp.tool()
 def get_selection() -> dict[str, Any]:
-    """List the photos currently selected in the lighttable."""
+    """List the photos currently selected in the lighttable: `count`, and `images` with each photo's
+    id, filename, folder and version (the first 200). Tools with `all_selected=true` act on these."""
     return _guard(lambda: bridge.call("get_selection"))
+
+
+_SELECT_MODES = ("replace", "add", "remove", "clear")
+
+
+def _clean_ids(image_ids: Any, most: int) -> tuple[list[int] | None, dict[str, Any] | None]:
+    """A de-duplicated id list, or an error payload."""
+    if (not isinstance(image_ids, list) or not 1 <= len(image_ids) <= most
+            or any(_bad_int(i, "image_ids", 1, 2**31 - 1) for i in image_ids)):
+        return None, {"ok": False, "error": "bad_image_ids",
+                      "message": f"image_ids must be a list of 1 to {most} integer photo ids"}
+    return list(dict.fromkeys(image_ids)), None
+
+
+@mcp.tool()
+@_text_args("mode")
+def select_images(image_ids: list[int] | None = None, mode: str = "replace",
+                  whole_collection: bool = False) -> dict[str, Any]:
+    """Choose which photos are selected in the lighttable, so tools with `all_selected=true`
+    (`copy_modules`, `copy_edit`, `apply_style`, `set_rating`, `set_color_label`, `add_tag`,
+    `remove_tag`, `group_images`, `export_images`) act on exactly those photos.
+
+    image_ids: photo ids from `search_images` or `list_collection`.
+    whole_collection=true: instead of ids, every photo the lighttable currently shows (narrow it
+    first with `set_collection`).
+    mode: "replace" (default) makes these the selection; "add" / "remove" change the current
+    selection; "clear" selects nothing (no ids needed).
+    If any id matches no photo, nothing is changed (`unknown_ids`). The reply is the resulting
+    selection, as from `get_selection`.
+
+    `open_in_darkroom` resets the selection to the photo it opens, so select after opening. The
+    photo open in the darkroom stays open; selecting does not switch to it.
+    """
+    if mode not in _SELECT_MODES:
+        return {"ok": False, "error": "bad_mode", "message": f"mode must be one of {list(_SELECT_MODES)}"}
+    if not isinstance(whole_collection, bool):
+        return {"ok": False, "error": "bad_flag", "message": "whole_collection must be true or false"}
+    ids: list[int] | None = None
+    if mode != "clear":
+        if whole_collection == (image_ids is not None):
+            return {"ok": False, "error": "bad_request",
+                    "message": "give either image_ids or whole_collection=true (not both, not neither)"}
+        if image_ids is not None:
+            ids, error = _clean_ids(image_ids, 2000)
+            if error:
+                return error
+    return _guard(lambda: bridge.call("select_images", ids, mode, whole_collection, timeout=60))
 
 
 @mcp.tool()
@@ -1377,6 +1425,96 @@ def export_image(path: str, format: str = "jpeg", max_size: int = 0,
     size = max_size if max_size > 0 else None
     # Full-res high-quality renders can take minutes; give them room rather than aborting mid-render.
     return _guard(lambda: bridge.call("export_image", path, format.lower(), size, timeout=300))
+
+
+_EXPORT_EXTENSION = {"jpeg": "jpg", "jpg": "jpg", "png": "png", "tiff": "tif"}
+
+
+@mcp.tool()
+@_text_args("folder", "format")
+def export_images(folder: str, image_ids: list[int] | None = None, all_selected: bool = False,
+                  format: str = "jpeg", max_size: int = 0, overwrite: bool = False) -> dict[str, Any]:
+    """Export several photos (each with its edit) into one folder, in one call.
+
+    folder: an existing folder; each file is named after its photo (`IMG_0042.CR2` -> `IMG_0042.jpg`;
+    virtual copies get `_v1`, `_v2`; two photos with the same name from different folders get `_<id>`).
+    image_ids: the photos to export (ids from `search_images`), up to 200; or all_selected=true for
+    the lighttable selection (`select_images`). Give one of the two. For just the photo open in the
+    darkroom use `export_image`.
+    format: jpeg/png/tiff. max_size: cap the long edge in pixels (0 = full resolution; photos are
+    never enlarged). overwrite=false leaves existing files alone and lists them under `skipped`.
+
+    Photos are exported one after another (a few seconds each, longer for full-size raws); the
+    reply lists `exported` (id, filename, path), `skipped` and `failed`, and stops early only if
+    darktable stops answering.
+    """
+    if format.lower() not in controls.EXPORT_FORMATS:
+        return {"ok": False, "error": "bad_format",
+                "message": f"format must be one of {sorted(controls.EXPORT_FORMATS)}"}
+    if isinstance(max_size, bool) or not isinstance(max_size, int) or not 0 <= max_size <= 16384:
+        return {"ok": False, "error": "bad_size", "message": "max_size must be an integer from 0 to 16384"}
+    for name, value in (("all_selected", all_selected), ("overwrite", overwrite)):
+        if not isinstance(value, bool):
+            return {"ok": False, "error": "bad_flag", "message": f"{name} must be true or false"}
+    if all_selected == (image_ids is not None):
+        return {"ok": False, "error": "bad_request",
+                "message": "give either image_ids or all_selected=true (not both, not neither)"}
+    target = Path(folder).expanduser()
+    if not folder.strip() or not target.is_dir():
+        return {"ok": False, "error": "bad_path", "message": f"output folder does not exist: {folder}",
+                "hint": "Create the folder first, or choose an existing one."}
+    try:
+        if image_ids is not None:
+            ids, error = _clean_ids(image_ids, 200)
+            if error:
+                return error
+            found = bridge.call("select_images_lookup", ids, timeout=60)
+        else:
+            found = bridge.call("get_selection", timeout=60)
+        if not isinstance(found, dict) or "error" in found:
+            return _guard(lambda: found)
+        photos = found.get("images") or []
+        if not photos:
+            return {"ok": False, "error": "no_selection", "message": "no photos are selected",
+                    "hint": "Select photos with select_images, or pass image_ids."}
+        if found.get("images_truncated") or len(photos) > 200:
+            return {"ok": False, "error": "too_many", "message": "more than 200 photos; export them in batches"}
+        extension = _EXPORT_EXTENSION[format.lower()]
+        stems = [Path(str(p["filename"])).stem + (f"_v{p['version']}" if p.get("version") else "") for p in photos]
+        size = max_size if max_size > 0 else None
+        exported: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        for photo, stem in zip(photos, stems):
+            if stems.count(stem) > 1:
+                stem = f"{stem}_{photo['id']}"
+            path = (target / f"{stem}.{extension}").as_posix()
+            entry = {"id": photo["id"], "filename": photo["filename"], "path": path}
+            if os.path.exists(path) and not overwrite:
+                skipped.append({**entry, "reason": "file exists"})
+                continue
+            try:
+                reply = bridge.call("export_one", photo["id"], path, format.lower(), size, timeout=300)
+            except DarktableNotRunning:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one bad photo must not stop the batch
+                failed.append({**entry, "reason": str(exc)[:300]})
+                continue
+            if isinstance(reply, dict) and "error" not in reply and os.path.exists(path):
+                exported.append(entry)
+            else:
+                reason = reply.get("error") if isinstance(reply, dict) else "unexpected reply from darktable"
+                failed.append({**entry, "reason": reason or "darktable wrote no file"})
+        result = {"folder": target.as_posix(), "exported_count": len(exported), "exported": exported,
+                  "skipped": skipped, "failed": failed}
+        if skipped and not exported and not failed:
+            result["hint"] = "every file already exists; pass overwrite=true to replace them"
+        if failed and not exported and not skipped:
+            return {"ok": False, "error": "export_failed", "message": "no photo could be exported",
+                    "result": result}
+        return {"ok": True, "result": result}
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
 
 
 # ---- WP-C: Platform support & resilience ----

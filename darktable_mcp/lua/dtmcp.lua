@@ -804,6 +804,9 @@ end
 function dtmcp._with_flushed_history(img, fn)
   local darkroom = dt.gui.views.darkroom
   if dt.gui.current_view() ~= darkroom then return fn() end
+  -- Re-entering the darkroom needs `img` alone selected; put the user's selection back afterwards,
+  -- or every preview and sidecar edit would silently undo a selection made for a batch tool.
+  local selected = dt.gui.selection()
   dt.gui.current_view(dt.gui.views.lighttable)
   for _ = 1, 60 do
     if dt.gui.current_view() ~= darkroom then break end
@@ -817,6 +820,7 @@ function dtmcp._with_flushed_history(img, fn)
   dtmcp._wait_ready()
   dtmcp._show_after_switch(img)
   dtmcp._wait_ready()
+  if selected and #selected > 1 then pcall(dt.gui.selection, selected) end
   if not ok then error(res) end
   return res
 end
@@ -859,6 +863,33 @@ function dtmcp.export_image(path, ext, max_size)
     fmt:write_image(img, path, false)
     return encode({ exported = path, image = img.filename })
   end)
+end
+
+-- Export one library photo (by id) with its edit to `path`; used for batch exports, one call per
+-- photo so a long batch cannot run into the bridge timeout. A photo open in the darkroom is
+-- flushed first, as for export_image.
+function dtmcp.export_one(image_id, path, ext, max_size)
+  local img
+  for i = 1, #dt.database do
+    if dt.database[i].id == image_id then img = dt.database[i]; break end
+  end
+  if not img then return encode({ error = "no photo with id " .. tostring(image_id) }) end
+  ext = (ext or "jpeg"):lower()
+  local fmt = dt.new_format(ext)
+  if ext == "jpeg" or ext == "jpg" then fmt.quality = 95 end
+  if max_size and tonumber(max_size) then
+    fmt.max_width = tonumber(max_size)
+    fmt.max_height = tonumber(max_size)
+  end
+  local function run()
+    fmt:write_image(img, path, false)   -- false = never larger than the photo (see export_image)
+    return encode({ exported = path, image = img.filename, id = img.id })
+  end
+  local open = dtmcp._current
+  if open and open.id == img.id and dt.gui.current_view() == dt.gui.views.darkroom then
+    return dtmcp._with_flushed_history(img, run)
+  end
+  return run()
 end
 
 -- ---- organizing: ratings, labels, tags, metadata --------------------------
@@ -970,11 +1001,91 @@ function dtmcp.list_collection(limit)
   return encode({ count = #out, total = #dt.collection, images = out })
 end
 
+local MAX_SELECTION_LISTED = 200
+
+local function selection_report(s, extra)
+  local names, images = {}, {}
+  for i = 1, #s do
+    names[#names + 1] = s[i].filename
+    if i <= MAX_SELECTION_LISTED then
+      images[#images + 1] = { id = s[i].id, filename = s[i].filename, folder = s[i].path,
+                              version = s[i].duplicate_index }
+    end
+  end
+  local out = extra or {}
+  out.count, out.selection, out.images = #s, names, images
+  if #s > MAX_SELECTION_LISTED then out.images_truncated = true end
+  return encode(out)
+end
+
 function dtmcp.get_selection()
-  local s = dt.gui.selection()
-  local out = {}
-  for i = 1, #s do out[#out + 1] = s[i].filename end
-  return encode({ count = #out, selection = out })
+  return selection_report(dt.gui.selection())
+end
+
+-- The photos with these ids, in the order given, reported like a selection (nothing is selected).
+function dtmcp.select_images_lookup(ids)
+  local want, found = {}, {}
+  for _, id in ipairs(ids or {}) do want[id] = true end
+  for i = 1, #dt.database do
+    local img = dt.database[i]
+    if want[img.id] then found[img.id] = img end
+  end
+  local out, missing = {}, {}
+  for _, id in ipairs(ids or {}) do
+    if found[id] then out[#out + 1] = found[id] else missing[#missing + 1] = id end
+  end
+  if #missing > 0 then
+    return encode({ error = "no photo with id " .. table.concat(missing, ", "), code = "unknown_ids",
+                    missing = missing })
+  end
+  return selection_report(out)
+end
+
+-- Change the lighttable selection. mode: replace (default), add, remove, clear. The photos are
+-- `ids`, or with `whole_collection` every photo the lighttable currently shows. Ids that match no
+-- photo are reported and nothing is changed.
+function dtmcp.select_images(ids, mode, whole_collection)
+  mode = mode or "replace"
+  if mode == "clear" then
+    dt.gui.selection({})
+    return selection_report(dt.gui.selection(), { mode = mode })
+  end
+  local picked, missing = {}, {}
+  if whole_collection then
+    for i = 1, #dt.collection do picked[#picked + 1] = dt.collection[i] end
+  else
+    local want, found = {}, {}
+    for _, id in ipairs(ids or {}) do want[id] = true end
+    for i = 1, #dt.database do
+      local img = dt.database[i]
+      if want[img.id] then found[img.id] = img end
+    end
+    for _, id in ipairs(ids or {}) do
+      if found[id] then picked[#picked + 1] = found[id] else missing[#missing + 1] = id end
+    end
+  end
+  if #missing > 0 then
+    return encode({ error = "no photo with id " .. table.concat(missing, ", "), code = "unknown_ids",
+                    missing = missing })
+  end
+  local result = picked
+  if mode ~= "replace" then
+    local in_picked, seen = {}, {}
+    for _, img in ipairs(picked) do in_picked[img.id] = true end
+    result = {}
+    for _, img in ipairs(dt.gui.selection()) do
+      if not (mode == "remove" and in_picked[img.id]) and not seen[img.id] then
+        result[#result + 1] = img; seen[img.id] = true
+      end
+    end
+    if mode == "add" then
+      for _, img in ipairs(picked) do
+        if not seen[img.id] then result[#result + 1] = img; seen[img.id] = true end
+      end
+    end
+  end
+  dt.gui.selection(result)
+  return selection_report(dt.gui.selection(), { mode = mode })
 end
 
 function dtmcp.duplicate_image(with_edit)
