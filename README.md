@@ -405,6 +405,47 @@ frame per scene (`open_in_darkroom`, `apply_recipe`, `set_control`, `get_preview
 | `diagnose` | — | Troubleshoot the connection: gdbus path, whether darktable is running, version, config directory, and any stale lock files. Call this first when other tools fail. |
 | `darktable_guide` | — | Return the intent→control guide Claude uses to translate plain-language requests. (Also exposed as the `darktable://guide` MCP resource.) |
 
+### Playbooks
+
+| Tool | Parameters | Description |
+|---|---|---|
+| `list_playbooks` | — | Name and "use when" line of every editing playbook (see "Playbooks" below). |
+| `get_playbook` | `name` | The full playbook: numbered steps naming exact tools and arguments, what to look at after each step, starting values and ranges, the tools' limits and common mistakes. An unknown name returns an `unknown_playbook` error that lists the valid names. |
+
+---
+
+## Playbooks
+
+With 60+ tools a model needs more than tool descriptions: it needs the good *workflows* (how to place a
+mask accurately, how to darken a sky without touching the foreground). Playbooks are those workflows,
+written as numbered steps with exact calls and starting values. Their tool, control, module and shape
+names are checked by the test suite against the real tools, so they cannot silently go stale.
+
+| Playbook | Use when |
+|---|---|
+| `local-edit-basics` | Any masked (local) edit. Start here. |
+| `sky-and-foreground` | A bright sky must be darkened (or the ground lifted) without the other half changing. |
+| `portrait-retouch` | Blemishes, gentle skin work, eyes, with restraint. |
+| `dodge-and-burn` | Local lightening and darkening with soft masks. |
+| `subject-pop` | Make a subject stand out (darker surroundings, vignette, local contrast). |
+| `spot-and-distraction-removal` | Sensor dust or a distracting object (retouch). |
+| `crop-and-straighten` | Level a horizon, crop, and how framing affects masks. |
+| `batch-consistent-look` | Give a set of photos the look of one edited photo. |
+| `safe-experimenting` | Try a bold edit and be able to go back (there is no undo). |
+
+They reach a model in four ways, so any client finds them:
+
+- **Tools** `list_playbooks` / `get_playbook(name)`, available to every MCP client.
+- **Server instructions:** one sentence telling the model to read the matching playbook before a local
+  edit, and the same pointer at the top of `darktable_guide`.
+- **MCP prompts:** each playbook is also an MCP prompt of the same name (clients that list prompts show
+  them as slash commands or templates).
+- **A packaged skill** for clients that support skills: `skills/darktable-editing/SKILL.md`. Copy the
+  `skills/darktable-editing` folder to `~/.claude/skills/` (or a project's `.claude/skills/`).
+
+The playbooks live in `darktable_mcp/playbooks.py`, the single source of truth. The skill's playbook index is
+generated from it (`python -m darktable_mcp.playbooks` prints the block) and a test fails when they differ.
+
 ---
 
 ## Control vocabulary & semantic looks
@@ -583,12 +624,14 @@ dark-table-mcp/
 │   ├── server.py         # the MCP tools (FastMCP) — the source of truth for the tool list
 │   ├── bridge.py         # DBus Remote.Lua transport via gdbus; error types (incl. hung); process control; diagnose()
 │   ├── controls.py       # control/module registries, recipes, semantic looks, starter styles, the intent guide
+│   ├── playbooks.py      # step-by-step editing playbooks (served as tools, prompts and a skill)
 │   ├── config.py         # OS-aware binary/gdbus/config-dir location, DBus constants, timeouts
 │   ├── headless.py       # darktable-cli rendering, proofs, Pillow contact sheets
 │   ├── extra_styles.py   # 15 additional starter-style recipes (merged into the pack)
 │   └── lua/
 │       └── dtmcp.lua     # companion Lua helper, auto-injected into the live session
 ├── docs/plans/           # 2026-07-05 design; 2026-12-06 Linux batch-editing improvements
+├── skills/darktable-editing/  # packaged skill (SKILL.md) pointing at the playbooks
 ├── tools/linux/          # field scripts + JSON recipes from the first Linux batch
 ├── tests/
 └── pyproject.toml        # deps, entry point (darktable-mcp), Python 3.10+

@@ -252,6 +252,10 @@ INTENT_GUIDE = """\
 You control a live darktable darkroom. Edits appear on screen as you make them. Prefer exact values
 with `set_control` or `apply_recipe`; use nudges only for small follow-up changes.
 
+## Playbooks
+Before a local edit (mask, retouch, crop/straighten, extra module instance, batch copy) call
+`list_playbooks`, then `get_playbook(name)` for the matching workflow (start with `local-edit-basics`).
+
 ## Two ways to edit
 - `apply_look(look)` — a one-word semantic move that nudges several controls together. Best first
   step for a vibe: warmer, cooler, brighter, darker, punchy, vivid, muted, faded, moody, golden,
