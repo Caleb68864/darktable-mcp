@@ -397,6 +397,8 @@ the next preview shows no change.
 - A film or cinema look from a LUT file: `apply_lut()` lists the files in darktable's LUT folder,
   `apply_lut(file="...")` applies one; soften it with `set_blend("lut3d", opacity=...)`. Do the
   exposure and white balance first: a look is made for a normally exposed, neutral picture.
+- A border or mat as the very last step: `add_frame(size_percent=8)` (white), `color="black"`,
+  `aspect="1:1"` for a square canvas. It changes the picture's size, so do masks and crops first.
 - Beyond the everyday controls above, EVERY darktable module with sliders is drivable: `list_modules`
   (optionally `search="blur"`), then `describe_module("<module>")` for its settings and ranges, then
   `set_module_params("<module>", {"<setting>": value})`. Use this for bloom, soften, split-toning,
