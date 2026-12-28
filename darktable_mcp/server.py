@@ -21,6 +21,7 @@ from . import controls
 from . import framing
 from . import history
 from . import masks
+from . import module_catalog
 from . import overlay
 from . import playbooks
 from .bridge import (
@@ -1846,14 +1847,223 @@ def set_control(control: str, value: float, instance: int = 0) -> dict[str, Any]
 @mcp.tool()
 @_text_args("module")
 def set_module(module: str, enabled: bool) -> dict[str, Any]:
-    """Enable or disable a named darktable processing module."""
+    """Switch a darktable processing module on or off. `module`: any name from `list_modules`
+    (e.g. "lens" for lens correction, "monochrome", "bloom") or one of the older friendly names."""
     name = module.lower()
-    if name not in controls.MODULES:
-        return {"ok": False, "error": "unknown_module",
-                "message": f"'{module}' is not a known module. Valid: {sorted(controls.MODULES)}"}
     if not isinstance(enabled, bool):
         return {"ok": False, "error": "bad_enabled", "message": "enabled must be a boolean"}
-    return _guard(lambda: bridge.call("set_module", name, enabled))
+    if name in controls.MODULES:
+        return _guard(lambda: bridge.call("set_module", name, enabled))
+    operation, _entry, error = _catalog_module(module)
+    if error:
+        return error
+    reply = _guard(lambda: bridge.call("set_module_op", operation, enabled))
+    if reply.get("ok"):
+        reply["result"] = {"module": operation, **reply["result"]}
+    return reply
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def _catalog_module(module: Any) -> tuple[str | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Find a module of the catalog by darktable's internal name, its title in darktable's interface
+    or one of this server's older friendly names. Returns (operation, entry, error)."""
+    error = _bad_text(module, "module", 64, required=True)
+    if error:
+        return None, None, error
+    wanted = _plain(module)
+    catalog = module_catalog.MODULES
+    for operation, entry in catalog.items():
+        if wanted in (_plain(operation), _plain(entry["title"])):
+            return operation, entry, None
+    friendly = controls.MODULES.get(module.strip().lower())
+    if friendly in catalog:
+        return friendly, catalog[friendly], None
+    close = sorted(entry["title"] for operation, entry in catalog.items()
+                   if wanted and (wanted in _plain(entry["title"]) or wanted in operation))
+    return None, None, {"ok": False, "error": "unknown_module",
+                        "message": f"'{module}' is not a module this server can drive."
+                                   + (f" Did you mean: {close}?" if close else " `list_modules` shows all of them.")}
+
+
+@mcp.tool()
+def list_modules(search: str = "") -> dict[str, Any]:
+    """List every darktable processing module this server can drive (about 60: tone, colour, detail,
+    correction, effect and technical modules), each with what it is for.
+
+    `search` narrows the list to modules whose name or purpose contains that text ("blur", "denoise",
+    "black & white"). Each entry: `module` (the name to pass to other tools), `title` (its name in
+    darktable's interface), `purpose`, `controls` (how many settings `set_module_params` can change),
+    `masks` (whether `add_mask` / `add_parametric_mask` / `set_blend` work on it) and `raw_only`.
+    Next: `describe_module` for a module's settings, then `set_module_params`. The everyday controls
+    (exposure, contrast, saturation, ...) are quicker through `adjust` / `set_control`; curves, colour
+    pickers and lens selection are not drivable (use `apply_style` for looks that need them).
+    """
+    error = _bad_text(search, "search", 80)
+    if error:
+        return error
+    wanted = _plain(search)
+    found = []
+    for operation, entry in module_catalog.MODULES.items():
+        if wanted and wanted not in _plain(f"{operation} {entry['title']} {entry['purpose']}"):
+            continue
+        item = {"module": operation, "title": entry["title"], "purpose": entry["purpose"],
+                "controls": len(entry["controls"]), "masks": entry["masks"]}
+        if entry.get("raw_only"):
+            item["raw_only"] = True
+        found.append(item)
+    return {"ok": True, "result": {"modules": found, "count": len(found)}}
+
+
+def _describe_control(name: str, control: dict[str, Any]) -> dict[str, Any]:
+    described = {"name": name, "label": control["path"].split("/", 2)[2], "kind": control["kind"]}
+    for key in ("min", "max", "usual", "default", "unit", "options"):
+        if key in control:
+            described[key] = control[key]
+    if control.get("more_options"):
+        described["note"] = "darktable offers more options than are listed here"
+    return described
+
+
+@mcp.tool()
+def describe_module(module: str) -> dict[str, Any]:
+    """Show the settings of one darktable module that `set_module_params` can change.
+
+    `module`: a name from `list_modules` (darktable's internal name such as "bloom", or its title
+    such as "split-toning"). Each control has a `name` (pass it to `set_module_params`), its `label`
+    in darktable's interface and a `kind`:
+    - "slider": a number between `min` and `max` (hard limits; `usual` is the range the slider
+      normally covers; `default` and `unit` where known),
+    - "dropdown": one of `options` (text),
+    - "toggle": true or false.
+    The numbers are the ones darktable's own sliders show.
+    """
+    operation, entry, error = _catalog_module(module)
+    if error:
+        return error
+    result = {"module": operation, "title": entry["title"], "purpose": entry["purpose"], "masks": entry["masks"],
+              "controls": [_describe_control(name, control) for name, control in entry["controls"].items()]}
+    if entry.get("raw_only"):
+        result["raw_only"] = True
+    if not entry["controls"]:
+        result["note"] = "no drivable settings: switch it on or off with set_module"
+    return {"ok": True, "result": result}
+
+
+def _param_value(name: str, control: dict[str, Any], value: Any) -> Any:
+    """Check one value against its control; returns the value to send. Raises ValueError."""
+    kind = control["kind"]
+    if kind == "slider":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not controls.math.isfinite(value):
+            raise ValueError(f"{name} is a slider: give a number from {control['min']} to {control['max']}")
+        return float(value)
+    if kind == "dropdown":
+        options = control["options"]
+        if isinstance(value, str):
+            for option in options:
+                if _plain(option) == _plain(value):
+                    return option
+        raise ValueError(f"{name} is a dropdown: give one of {options}")
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} is a toggle: give true or false")
+    return value
+
+
+@mcp.tool()
+def set_module_params(module: str, params: dict, instance: int = 0) -> dict[str, Any]:
+    """Change settings of ANY darktable module: sliders, dropdowns and toggles, several at once.
+
+    This reaches the modules and settings the everyday tools do not cover (bloom, soften, split-toning,
+    monochrome, diffuse or sharpen, color calibration, blurs, graduated density, censorize, highlight
+    reconstruction, demosaic, hot pixels, ...). `module` and the control names come from
+    `list_modules` and `describe_module`; read `describe_module` first for ranges and options.
+    params: {control name: value}: a number for a slider (clamped to its limits; the reply says so),
+    an option's text for a dropdown, true/false for a toggle. Up to 40 at once, applied in the order
+    given; the module is switched on. Examples:
+    set_module_params("bloom", {"strength": 40, "size": 30})
+    set_module_params("monochrome", {"highlights": 0.2})
+    set_module_params("color calibration", {"adaptation": "CAT16 (CIECAM16)"})
+    Everything is checked before anything is changed. Each change is one undo step in darktable.
+    `instance` as for `set_control`. Raw-only modules refuse JPEG/PNG photos. A setting that darktable
+    hides in the module's current mode is reported under `failed` and the rest still apply. Always
+    look at `get_preview` afterwards; `set_module(module, false)` switches the module off again.
+    """
+    operation, entry, error = _catalog_module(module)
+    error = error or _bad_instance(instance)
+    if error:
+        return error
+    if not isinstance(params, dict) or not params or len(params) > 40:
+        return {"ok": False, "error": "bad_params",
+                "message": "params must be a non-empty object {control name: value} with at most 40 entries"}
+    available = entry["controls"]
+    wanted = []
+    for name, value in params.items():
+        key = _plain(name).replace(" ", "_") if isinstance(name, str) else ""
+        control = available.get(key)
+        if control is None:
+            return {"ok": False, "error": "unknown_control",
+                    "message": f"{entry['title']} has no control '{name}'. Its controls: {sorted(available)}"}
+        try:
+            wanted.append((key, control, _param_value(key, control, value)))
+        except ValueError as exc:
+            return {"ok": False, "error": "bad_value", "message": str(exc)}
+    position, error = _action_position(operation, instance)
+    if error:
+        return error
+    applied: dict[str, Any] = {}
+    clamped: list[str] = []
+    failed: dict[str, str] = {}
+    try:
+        for key, control, value in wanted:
+            reply = bridge.call("set_param", control["path"], control["kind"], value, position, timeout=60)
+            if not isinstance(reply, dict) or reply.get("error"):
+                failed[key] = reply.get("error") if isinstance(reply, dict) else "unexpected reply from darktable"
+                continue
+            if control["kind"] == "slider":
+                got = reply.get("applied")
+                if isinstance(got, (int, float)) and controls.math.isfinite(got):
+                    applied[key] = round(got, 5)
+                    if abs(got - value) > 0.01 * max(1.0, abs(value)):
+                        clamped.append(key)
+                else:
+                    applied[key] = value
+            elif control["kind"] == "dropdown":
+                index = reply.get("index")
+                if index != control["options"].index(value):
+                    failed[key] = f"darktable does not offer '{value}' here (the list depends on the photo or mode)"
+                else:
+                    applied[key] = value
+            else:
+                applied[key] = bool(reply.get("state"))
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        payload = _error_payload(exc)
+        payload["applied_before_error"] = applied
+        return payload
+    result: dict[str, Any] = {"module": operation, "applied": applied}
+    if instance:
+        result["instance"] = instance
+    if clamped:
+        result["clamped"] = clamped
+    if failed:
+        result["failed"] = failed
+    if not applied:
+        return {"ok": False, "error": "darktable_error", "message": "; ".join(f"{k}: {v}" for k, v in failed.items()),
+                "failed": failed}
+    return {"ok": True, "result": result}
+
+
+def _action_position(operation: str, instance: int) -> tuple[int, dict[str, Any] | None]:
+    """Where darktable's action system finds an instance of a module (0 = its preferred one). With
+    extra instances even instance 0 is addressed by its place in the pipeline, which the sidecar knows."""
+    if not instance and operation not in _extra_instances:
+        return 0, None
+    found = _sidecar_edit(lambda sidecar, _geometry: {
+        "position": masks.action_position(sidecar, operation, instance)}, write=False)
+    if not found.get("ok"):
+        return 0, found
+    return found["result"]["position"], None
 
 
 @mcp.tool()

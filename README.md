@@ -235,7 +235,7 @@ right controls.
 
 ## Tools reference
 
-The server exposes **70 tools**. All editing/organizing tools act on the photo currently open in
+The server exposes **73 tools**. All editing/organizing tools act on the photo currently open in
 the darkroom by default; those noted below accept `all_selected=true` to act on the entire
 lighttable selection instead.
 
@@ -248,7 +248,10 @@ lighttable selection instead.
 | `adjust` | `control`, `direction`, `amount=3` | Nudge one control and watch it change live. `control`: any name from the controls table below (brightness/exposure, warmth, tint, contrast, saturation, vibrance, shadows, highlights, local_contrast, sharpen, dehaze, vignette, grain, chroma, …). `direction`: up/down. `amount`: 1 (tiny) – 10 (large). |
 | `reset_current` | — | Discard all edits on the current photo and start over. (Re-applies darktable's scene-referred defaults, incl. color calibration — not the camera's as-shot look.) |
 | `set_control` | `control`, `value` | Set an **exact** value in real units (e.g. `exposure` 1.2 EV, `shadows` 10). Returns the value darktable applied (real units; `clamped: true` if it was past the slider's limit). Prefer this over `adjust` for repeatable edits. |
-| `set_module` | `module`, `enabled` | Turn a module on/off: `denoise`, `color_calibration`, `shadows_highlights`, `color_balance`, `sigmoid`, `filmic`, `exposure`, `local_contrast`, `sharpen`, `dehaze`, `vignette`, `grain`, `agx`, `tone_equalizer`, `color_equalizer`. |
+| `set_module` | `module`, `enabled` | Turn any module on/off: every name from `list_modules` (e.g. `lens`, `monochrome`, `bloom`) plus the older friendly names (`denoise`, `color_calibration`, `shadows_highlights`, `color_balance`, `local_contrast`, `dehaze`, `tone_equalizer`, `color_equalizer`, ...). |
+| `list_modules` | `search=""` | The 59 darktable modules this server can drive, each with its purpose, number of drivable settings, whether masks work on it and whether it is raw-only. `search` filters by name or purpose. |
+| `describe_module` | `module` | One module's drivable settings: sliders (hard `min`/`max`, `usual` range, `default`, `unit` where known), dropdowns (`options`) and toggles. |
+| `set_module_params` | `module`, `params`, `instance=0` | Set sliders, dropdowns and toggles of any listed module, several at once (`{"strength": 40, "size": 30}`); validated before anything changes, switches the module on, reports clamped values and any setting darktable hides in the current mode. 296 settings across the 59 modules, each checked against a live darktable 5.6.0. |
 | `set_white_balance` | `mode` | `as_shot` (the camera's WB) or `camera_reference` (D65). |
 | `crop` | `left`, `top`, `right`, `bottom`, `aspect=None` | Crop to a box given as fractions of the whole (uncropped) photo as displayed; `crop(0, 0, 1, 1)` removes the crop. `aspect` (`"3:2"`, `"4:5"`, `"1:1"`, `"16:9"`, `"original"`) picks the largest centred box of that shape inside the given box. Reports the final box, pixel size and aspect. |
 | `straighten` | `degrees`, `crop_to_fit=true` | Rotate by -10 to 10 degrees (positive = counter-clockwise on screen) to level a horizon; `crop_to_fit` trims the empty corners at the photo's own aspect ratio. `0` removes it. |

@@ -379,6 +379,11 @@ the next preview shows no change.
   confirm a change did what was meant, e.g. before export: no clipped highlights. When the numbers
   are for a parametric mask, pass `as_seen_by="<the masked module>"`: a mask looks at its module's
   input, which on a raw differs from the finished picture.
+- Beyond the everyday controls above, EVERY darktable module with sliders is drivable: `list_modules`
+  (optionally `search="blur"`), then `describe_module("<module>")` for its settings and ranges, then
+  `set_module_params("<module>", {"<setting>": value})`. Use this for bloom, soften, split-toning,
+  monochrome, graduated density, diffuse or sharpen, blurs, censorize, color calibration,
+  highlight reconstruction, hot pixels, lens correction (`set_module("lens", true)`) and the rest.
 - `show_effect("<module>")` shows where that module changes the picture (yellow tint) and how much,
   in numbers: the check for any mask, above all tone and colour masks, which have no outline.
 - To judge whether an edit helped, look at `compare_preview` (left: before, right: after) instead

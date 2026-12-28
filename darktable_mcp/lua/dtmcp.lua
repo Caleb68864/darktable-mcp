@@ -241,7 +241,7 @@ end
 
 -- Modules whose controls only exist for raw photos. Acting on their (never built) widgets with a
 -- JPEG/PNG open crashed darktable in testing, so refuse before touching them.
-local RAW_ONLY = { highlights = true }
+local RAW_ONLY = { highlights = true, cacorrect = true, demosaic = true, hotpixels = true, rawdenoise = true }
 
 local function needs_raw(path)
   local op = path:match("^iop/([^/]+)")
@@ -502,6 +502,53 @@ function dtmcp.set_control(control, value, position)
   local result = set_control_value(control and control:lower() or "", tonumber(value), position)
   if not result.ok then return encode({ error = result.error, where = "set_control" }) end
   return encode(result)
+end
+
+-- Set one control of any module by its action path. `kind` is "slider" (value: a number in the
+-- slider's own units), "dropdown" (value: the option's label) or "toggle" (value: true/false).
+-- The path comes from the server's catalog of checked controls, never from the caller's free text.
+-- Replies with what darktable applied: sliders the clamped value, dropdowns the option's index
+-- (0-based; darktable reads a selection back as -(index + 1)), toggles the new state.
+function dtmcp.set_param(path, kind, value, position)
+  local err = ensure_darkroom()
+  if err then return encode({ error = err }) end
+  if type(path) ~= "string" or not path:match("^iop/[%w_]+/.") then return encode({ error = "bad control path" }) end
+  local raw_err = needs_raw(path)
+  if raw_err then return encode({ error = raw_err }) end
+  dtmcp._wait_ready()
+  position = tonumber(position) or 0
+  local module = path:match("^(iop/[^/]+)")
+  dt.gui.action(module, position, "enable", "on", 1)
+  local function number(x) if type(x) == "number" and x == x then return x end return nil end
+  if kind == "slider" then
+    local applied = number(dt.gui.action(path, position, "value", "set", tonumber(value)))
+    local readback = number(dt.gui.action(path, position, "value", "", 0))
+    if not readback then return encode({ error = "darktable did not accept this control on this photo" }) end
+    return encode({ applied = applied })
+  elseif kind == "dropdown" then
+    dt.gui.action(path, position, "selection", "item:" .. tostring(value), 1)
+    local readback = number(dt.gui.action(path, position, "selection", "", 0))
+    if not readback then return encode({ error = "darktable did not accept this control on this photo" }) end
+    return encode({ index = math.floor(-readback - 1 + 0.5) })
+  elseif kind == "toggle" then
+    local state = number(dt.gui.action(path, position, "", value and "on" or "off", 1))
+    if not state then return encode({ error = "darktable did not accept this control on this photo" }) end
+    return encode({ state = state ~= 0 })
+  end
+  return encode({ error = "unknown control kind: " .. tostring(kind) })
+end
+
+-- Switch any module on or off by darktable's own module name.
+function dtmcp.set_module_op(op, enabled, position)
+  local err = ensure_darkroom()
+  if err then return encode({ error = err }) end
+  if type(op) ~= "string" or not op:match("^[%w_]+$") then return encode({ error = "bad module name" }) end
+  local raw_err = needs_raw("iop/" .. op)
+  if raw_err and enabled then return encode({ error = raw_err }) end
+  dtmcp._wait_ready()
+  local state = dt.gui.action("iop/" .. op, tonumber(position) or 0, "enable", enabled and "on" or "off", 1)
+  if type(state) ~= "number" or state ~= state then return encode({ error = "darktable has no module " .. op }) end
+  return encode({ enabled = state ~= 0 })
 end
 
 function dtmcp.set_module(module, enabled)
