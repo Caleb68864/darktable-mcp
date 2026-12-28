@@ -2550,11 +2550,18 @@ def crop(left: float, top: float, right: float, bottom: float, aspect: str | Non
     box (use crop(0, 0, 1, 1, "1:1") for a centred square of the whole photo). The reply reports
     the final box, size in pixels and aspect. Existing masks stay on the same picture content.
     Call `get_preview` afterwards to check the framing; `reset_current` also removes the crop.
+    On a photo with a frame (`add_frame`) the numbers still refer to the photo without its border.
     """
     if aspect is not None and not isinstance(aspect, str):
         return {"ok": False, "error": "bad_aspect", "message": "aspect must be text such as '3:2'"}
-    return _sidecar_edit(lambda sidecar, geometry: framing.set_crop(
-        sidecar, geometry, left, top, right, bottom, aspect))
+    def edit(sidecar: masks.Sidecar, geometry: masks.Geometry) -> dict[str, Any]:
+        result = framing.set_crop(sidecar, geometry, left, top, right, bottom, aspect)
+        if geometry.frame != (0.0, 0.0, 1.0, 1.0):
+            result["note"] = ("this photo has a frame (add_frame): the crop's numbers are fractions of the photo "
+                              "itself, without the frame's border")
+        return result
+
+    return _sidecar_edit(edit)
 
 
 @mcp.tool()
@@ -3187,8 +3194,9 @@ def add_mask(module: str, shapes: list[dict], invert: bool = False, replace: boo
              instance: int = 0) -> dict[str, Any]:
     """Limit a module's effect to drawn shapes on the photo open in the darkroom (a local edit).
 
-    Positions are fractions of the photo as shown by `get_preview`: x 0 = left edge, 1 = right;
-    y 0 = top, 1 = bottom. Sizes (radius, feather) are fractions of the photo's width.
+    Positions are fractions of the picture as shown by `get_preview` (with its frame, when
+    `add_frame` put one around it): x 0 = left edge, 1 = right;
+    y 0 = top, 1 = bottom. Sizes (radius, feather) are fractions of that picture's width.
     Each shape is an object:
     - {"type": "circle", "x": 0.5, "y": 0.4, "radius": 0.1}
     - {"type": "ellipse", "x": .., "y": .., "radius_x": 0.2, "radius_y": 0.1, "rotation": 0}
