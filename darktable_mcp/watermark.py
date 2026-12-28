@@ -124,9 +124,29 @@ def clean(text: Any = None, position: Any = None, size_percent: Any = None, colo
     if file is not None:
         if not isinstance(file, str) or file.strip() not in available_files():
             raise ValueError(f"file must be one of {available_files()} (put your own .svg or .png into "
-                             f"{user_folder()} and restart darktable)")
+                             f"{user_folder()})")
         settings["file"] = file.strip()
     return settings
+
+
+_PLACEHOLDERS = {"text": "$(WATERMARK_TEXT)", "color": "$(WATERMARK_COLOR)", "font": "$(WATERMARK_FONT"}
+
+
+def unused(file: str, given: Any) -> list[str]:
+    """Which of the settings just given (text, color, font) this marker file does not use: a .png
+    is drawn as it is, and an .svg only takes them where it has darktable's placeholders. Only
+    files in the user's own folder can be looked into."""
+    asked = [name for name in ("text", "color", "font") if name in given]
+    if not asked:
+        return []
+    if file.lower().endswith(".png"):
+        return asked
+    try:
+        with open(os.path.join(user_folder(), file), encoding="utf-8", errors="replace") as handle:
+            content = handle.read()
+    except OSError:
+        return []
+    return [name for name in asked if _PLACEHOLDERS[name] not in content]
 
 
 def _margin(alignment: int) -> tuple[float, float]:
@@ -170,4 +190,12 @@ def write(sidecar: masks.Sidecar, settings: dict[str, Any]) -> dict[str, Any]:
     attributes["params"] = masks.encode_blob(_HEAD.pack(*head) + name + _TAIL.pack(*tail))
     attributes["enabled"] = "1"
     num = sidecar.append_history(attributes, sidecar.forms())
-    return {**_describe(head, name, tail, True), "history_item": num}
+    result = {**_describe(head, name, tail, True), "history_item": num}
+    ignored = unused(result["file"], settings)
+    if ignored:
+        result["note"] = (f"the marker file {result['file']} does not use {' or '.join(ignored)}: "
+                          + ("a .png is drawn as it is" if result["file"].lower().endswith(".png") else
+                             "an .svg only takes them where it contains $(WATERMARK_TEXT), $(WATERMARK_COLOR) "
+                             "or $(WATERMARK_FONT_FAMILY)")
+                          + ". Leave `file` out and give `text` for a plain text mark.")
+    return result

@@ -102,6 +102,12 @@ def render(
             copied_xmp = Path(temp_dir) / "edit.xmp"
             shutil.copy2(selected_xmp, copied_xmp)
             cmd.append(str(copied_xmp))
+            # this render runs with a fresh configuration folder: without the user's own watermark
+            # files in it, darktable would silently leave an own logo out of the picture
+            from . import config
+            own_marks = Path(config.config_dir()) / "watermarks"
+            if own_marks.is_dir():
+                shutil.copytree(own_marks, Path(temp_dir) / "watermarks")
         cmd.extend([str(out_path), "--hq", "true", "--apply-custom-presets", "false"])
         # darktable-cli's own options (incl. --width/--height) must precede --core; everything
         # after --core goes to the darktable core, which rejects them and prints usage.
