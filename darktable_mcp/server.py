@@ -15,6 +15,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP, Image
 
+from . import borders
 from . import compare
 from . import config as config_module
 from . import controls
@@ -2319,6 +2320,45 @@ def apply_lut(file: str = "", search: str = "", color_space: str = "sRGB",
                 f"(this tool took that from {source}); set it in darktable's preferences > processing and "
                 f"restart darktable. (A LUT that changes nothing would look the same.)")
     return reply
+
+
+@mcp.tool()
+def add_frame(size_percent: float | None = None, color: Any = None, aspect: Any = None,
+              position: list[float] | None = None, line_percent: float | None = None,
+              line_color: Any = None, line_offset: float | None = None) -> dict[str, Any]:
+    """Put a coloured border around the photo (a white gallery mat, a black frame, a square canvas
+    for social media): darktable's framing module. The border is added OUTSIDE the picture, so the
+    exported image gets bigger; nothing is cropped.
+
+    size_percent: border width, roughly in percent of the photo's shorter side (0-50; 5-10 is a
+      normal mat; measured: 10 gave a border of 8% of the shorter side). When an `aspect` forces
+      a shape, this is the width of the narrowest border.
+    color: "white" (default), "black", "grey", "light grey", "dark grey", "cream", "#rrggbb" or
+      [r, g, b] with 0-255.
+    aspect: the shape of the OUTER frame. "border" (default): the same border on all four sides.
+      "image": shaped like the photo. A ratio like "1:1" (square), "4:5", "3:2", "16:9" (up to 3:1):
+      the photo is set into a frame of that shape, e.g. a landscape photo on a square canvas.
+    position: [horizontal, vertical], where the photo sits in the frame when the borders differ;
+      [0.5, 0.5] centred (default), [0.5, 0.4] a little above centre as on a classic mat.
+    line_percent: a thin decorative line inside the border, its thickness in percent of the border
+      width (0 = none, 2-5 is fine); line_color as `color` (default black); line_offset 0-1: 0 the
+      line touches the photo, 1 it runs at the outer edge (default 0.5).
+    A setting you do not give is kept. Without arguments the current frame is returned and nothing
+    changes. `set_module("framing", false)` removes the frame. Add the frame LAST: it changes the
+    picture's size, so positions for masks, crops and measurements then refer to the framed
+    picture. Look at `get_preview` afterwards.
+    """
+    try:
+        settings = borders.clean(size_percent, color, aspect, position, line_percent, line_color, line_offset)
+    except ValueError as exc:
+        return {"ok": False, "error": "bad_setting", "message": str(exc)}
+    if not settings:
+        return _sidecar_edit(lambda sidecar, _geometry: borders.read(sidecar), write=False)
+    # the module has to be in the edit before its settings can be rewritten: switching it on puts it there
+    enabled = _guard(lambda: bridge.call("set_module_op", borders.OPERATION, True))
+    if not enabled.get("ok"):
+        return enabled
+    return _sidecar_edit(lambda sidecar, _geometry: borders.write(sidecar, settings))
 
 
 def _action_position(operation: str, instance: int) -> tuple[int, dict[str, Any] | None]:
