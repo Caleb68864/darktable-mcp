@@ -14,7 +14,7 @@ from darktable_mcp.module_catalog import MODULES
 
 
 def test_catalog_shape():
-    assert len(MODULES) >= 55 and sum(len(m["controls"]) for m in MODULES.values()) >= 290
+    assert len(MODULES) >= 55 and sum(len(m["controls"]) for m in MODULES.values()) >= 380
     for operation, module in MODULES.items():
         assert re.fullmatch(r"[a-z0-9_]+", operation) and module["title"] and module["purpose"]
         assert isinstance(module["masks"], bool)
@@ -36,6 +36,14 @@ def test_catalog_shape():
                 assert len(options) >= 2 and len(set(options)) == len(options), where
             else:
                 assert control["kind"] == "toggle", where
+            for other, values in control.get("when", {}).items():
+                switch = module["controls"][other]
+                assert other != name and values, where
+                if switch["kind"] == "toggle":
+                    assert values in ([True], [False]), where
+                else:
+                    assert switch["kind"] == "dropdown" and set(values) < set(switch["options"]), where
+            assert "also" not in control or control.get("when"), where
 
 
 def test_catalog_agrees_with_the_older_tables():
@@ -140,6 +148,46 @@ def test_clamped_values_and_hidden_settings_are_reported(bridge):
     result = server.set_module_params("bloom", {"strength": 500, "size": 20, "threshold": 80})["result"]
     assert result["applied"] == {"strength": 99.99999, "threshold": 80.0} and result["clamped"] == ["strength"]
     assert list(result["failed"]) == ["size"]
+
+
+def test_describe_module_says_which_mode_a_setting_needs():
+    highlights = {c["name"]: c for c in server.describe_module("highlights")["result"]["controls"]}
+    assert highlights["combine"]["only_when"] == "method is 'segmentation based'"
+    assert highlights["strength"]["only_when"].startswith("method is 'segmentation based'; rebuild is 'generic' or ")
+    assert "only_when" not in highlights["method"] and "only_when" not in highlights["clipping_threshold"]
+    demosaic = {c["name"]: c for c in server.describe_module("demosaic")["result"]["controls"]}
+    assert demosaic["iterations"]["only_when"] == "capture_sharpen is on"
+    assert demosaic["sharp_center"]["only_when"] == "capture_sharpen is on; corner boost above 0"
+    filmic = {c["name"]: c for c in server.describe_module("filmic rgb")["result"]["controls"]}
+    assert filmic["hardness"]["only_when"] == "auto_adjust_hardness is off"
+
+
+def test_the_setting_that_reveals_others_is_sent_first(bridge):
+    reply = server.set_module_params("highlights", {"strength": 0.5, "iterations": 30, "rebuild": "generic",
+                                                    "clipping_threshold": 0.9, "method": "segmentation based"})
+    assert reply["ok"] and list(reply["result"]["applied"]) == ["clipping_threshold", "method", "iterations", "rebuild", "strength"]
+    assert [call[1].rsplit("/", 1)[1] for call in bridge.calls] == [
+        "clipping threshold", "method", "iterations", "rebuild", "strength"]
+
+
+def test_a_hidden_setting_says_what_it_needs_and_the_rest_applies(bridge, monkeypatch):
+    monkeypatch.setattr(server.time, "sleep", lambda _seconds: None)
+    bridge.replies = {"iop/bilat/highlights": {"error": "darktable did not accept this control on this photo"}}
+    reply = server.set_module_params("local contrast", {"highlights": 1.5, "detail": 2})
+    assert reply["ok"] and reply["result"]["applied"] == {"detail": 2.0}
+    assert "needs mode is 'local laplacian filter'" in reply["result"]["failed"]["highlights"]
+    # asked twice: darktable may still be redrawing the module after the switch
+    assert [call[1] for call in bridge.calls].count("iop/bilat/highlights") == 2
+    alone = server.set_module_params("local contrast", {"highlights": 1.5})
+    assert alone["ok"] is False and "local laplacian filter" in alone["message"]
+
+
+def test_angle_sliders_have_their_real_limits():
+    for module, name, low, high in (("ashift", "rotation", -180, 180), ("graduatednd", "rotation", -180, 180),
+                                    ("colorbalancergb", "hue_shift", -180, 180), ("colorbalancergb", "gain_hue", 0, 360),
+                                    ("blurs", "rotation", -1.5708, 1.5708), ("primaries", "tint_hue", -3.1416, 3.1416)):
+        control = MODULES[module]["controls"][name]
+        assert (control["min"], control["max"]) == (low, high), (module, name)
 
 
 def test_an_option_darktable_does_not_take_is_a_failure(bridge):

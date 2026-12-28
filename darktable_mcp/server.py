@@ -1930,7 +1930,34 @@ def _describe_control(name: str, control: dict[str, Any]) -> dict[str, Any]:
             described[key] = control[key]
     if control.get("more_options"):
         described["note"] = "darktable offers more options than are listed here"
+    if control.get("when"):
+        described["only_when"] = _when_text(control)
     return described
+
+
+def _when_text(control: dict[str, Any]) -> str:
+    """In words, the mode a control needs before darktable shows it: "method is 'x' or 'y'"."""
+    parts = []
+    for other, values in control["when"].items():
+        if values in ([True], [False]):
+            parts.append(f"{other} is {'on' if values[0] else 'off'}")
+        else:
+            parts.append(f"{other} is " + " or ".join(f"'{value}'" for value in values))
+    if control.get("also"):
+        parts.append(control["also"])
+    return "; ".join(parts)
+
+
+def _switches_first(wanted: list[tuple[str, dict[str, Any], Any]]) -> list[tuple[str, dict[str, Any], Any]]:
+    """Put a setting that reveals others ahead of the ones it reveals; the given order otherwise."""
+    by_name = {key: control for key, control, _value in wanted}
+
+    def depth(key: str, seen: tuple[str, ...] = ()) -> int:
+        needs = [other for other in by_name[key].get("when", {}) if other in by_name and other not in seen]
+        return 1 + max((depth(other, seen + (key,)) for other in needs), default=-1)
+
+    return [item for _rank, _place, item in
+            sorted((depth(item[0]), place, item) for place, item in enumerate(wanted))]
 
 
 @mcp.tool()
@@ -1944,7 +1971,9 @@ def describe_module(module: str) -> dict[str, Any]:
       normally covers; `default` and `unit` where known),
     - "dropdown": one of `options` (text),
     - "toggle": true or false.
-    The numbers are the ones darktable's own sliders show.
+    The numbers are the ones darktable's own sliders show. `only_when` on a control means darktable
+    hides it, and ignores it, unless the named setting of the same module has one of the values given:
+    set that setting in the same `set_module_params` call (the order does not matter).
     """
     operation, entry, error = _catalog_module(module)
     if error:
@@ -1987,13 +2016,15 @@ def set_module_params(module: str, params: dict, instance: int = 0) -> dict[str,
     `list_modules` and `describe_module`; read `describe_module` first for ranges and options.
     params: {control name: value}: a number for a slider (clamped to its limits; the reply says so),
     an option's text for a dropdown, true/false for a toggle. Up to 40 at once, applied in the order
-    given; the module is switched on. Examples:
+    given, except that a setting which reveals others goes first; the module is switched on. Examples:
     set_module_params("bloom", {"strength": 40, "size": 30})
     set_module_params("monochrome", {"highlights": 0.2})
     set_module_params("color calibration", {"adaptation": "CAT16 (CIECAM16)"})
+    set_module_params("highlights", {"method": "guided laplacians", "iterations": 30})
     Everything is checked before anything is changed. Each change is one undo step in darktable.
     `instance` as for `set_control`. Raw-only modules refuse JPEG/PNG photos. A setting that darktable
-    hides in the module's current mode is reported under `failed` and the rest still apply. Always
+    hides in the module's current mode (`only_when` in `describe_module`) is reported under `failed`
+    with the setting it needs, and the rest still apply. Always
     look at `get_preview` afterwards; `set_module(module, false)` switches the module off again.
     """
     operation, entry, error = _catalog_module(module)
@@ -2022,10 +2053,17 @@ def set_module_params(module: str, params: dict, instance: int = 0) -> dict[str,
     clamped: list[str] = []
     failed: dict[str, str] = {}
     try:
-        for key, control, value in wanted:
+        for key, control, value in _switches_first(wanted):
             reply = bridge.call("set_param", control["path"], control["kind"], value, position, timeout=60)
+            if control.get("when") and isinstance(reply, dict) and reply.get("error"):
+                # darktable may still be redrawing the module after the switch that reveals this one
+                time.sleep(0.4)
+                reply = bridge.call("set_param", control["path"], control["kind"], value, position, timeout=60)
             if not isinstance(reply, dict) or reply.get("error"):
                 failed[key] = reply.get("error") if isinstance(reply, dict) else "unexpected reply from darktable"
+                if control.get("when"):
+                    failed[key] = (f"darktable hides this setting in the module's current mode: it needs "
+                                   f"{_when_text(control)}. Set that in the same call.")
                 continue
             if control["kind"] == "slider":
                 got = reply.get("applied")

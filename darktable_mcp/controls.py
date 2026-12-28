@@ -406,6 +406,9 @@ the next preview shows no change.
   `set_module_params("<module>", {"<setting>": value})`. Use this for bloom, soften, split-toning,
   monochrome, graduated density, diffuse or sharpen, blurs, censorize, color calibration,
   highlight reconstruction, hot pixels, lens correction (`set_module("lens", true)`) and the rest.
+  A setting marked `only_when` exists only in one mode of its module: give the setting that reveals
+  it in the same call, e.g. `set_module_params("local contrast", {"mode": "local laplacian filter",
+  "highlights": 1.2})` or `set_module_params("highlights", {"method": "segmentation based", "combine": 4})`.
 - `show_effect("<module>")` shows where that module changes the picture (yellow tint) and how much,
   in numbers: the check for any mask, above all tone and colour masks, which have no outline.
 - To judge whether an edit helped, look at `compare_preview` (left: before, right: after) instead

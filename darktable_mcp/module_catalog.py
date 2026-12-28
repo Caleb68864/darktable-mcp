@@ -5,8 +5,10 @@ then checked against a live 5.6.0 session: a control is listed only if darktable
 accepted it there. Slider `min`/`max` are the hard limits darktable clamped to, in the units its
 own slider shows; `usual` is the range the slider covers before it is dragged further; dropdown
 `options` are the labels darktable answered to (`more_options` marks a list that has entries this
-table does not name). Controls that are hidden until another setting reveals them, curves, colour
-pickers and file choosers are not here.
+table does not name). A control darktable only shows in some modes carries `when`: {another control
+of the module: the values that reveal it}, with `also` for a further condition in words; darktable
+ignores such a control while it is hidden. Angle sliders wrap around, so their limits come from the
+source, not from clamping. Curves, colour pickers and file choosers are not here.
 """
 
 from __future__ import annotations
@@ -39,6 +41,10 @@ MODULES: dict[str, dict[str, Any]] = {
             'look_lift': {'path': 'iop/agx/look/lift', 'kind': 'slider', 'min': -1, 'max': 1},
             'look_saturation': {'path': 'iop/agx/look/saturation', 'kind': 'slider', 'min': 0, 'max': 10},
             'look_slope': {'path': 'iop/agx/look/slope', 'kind': 'slider', 'min': 0, 'max': 10},
+            'look_preserve_hue': {'path': 'iop/agx/look/preserve hue', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0.6},
+            'curve_curve_y_gamma': {'path': 'iop/agx/curve/curve y gamma', 'kind': 'slider', 'min': 0.01, 'max': 100, 'default': 2.2, 'when': {'curve_keep_the_pivot_on_the_diagonal': [False]}},
+            'master_purity_boost': {'path': 'iop/agx/master purity boost', 'kind': 'slider', 'min': 0, 'max': 2, 'default': 1, 'when': {'disable_adjustments': [False], 'reverse_all': [False]}},
+            'master_rotation_reversal': {'path': 'iop/agx/master rotation reversal', 'kind': 'slider', 'min': 0, 'max': 2, 'default': 1, 'when': {'disable_adjustments': [False], 'reverse_all': [False]}},
         },
     },
     'ashift': {
@@ -46,8 +52,15 @@ MODULES: dict[str, dict[str, Any]] = {
         'purpose': 'rotate or distort perspective',
         'masks': False,
         'controls': {
-            'rotation': {'path': 'iop/ashift/rotation', 'kind': 'slider', 'min': -180, 'max': -44, 'unit': '°'},
+            'rotation': {'path': 'iop/ashift/rotation', 'kind': 'slider', 'min': -180, 'max': 180, 'default': 0, 'unit': '°'},
             'shear': {'path': 'iop/ashift/shear', 'kind': 'slider', 'min': -0.5, 'max': 0.5},
+            'lens_shift_vertical': {'path': 'iop/ashift/lens shift (vertical)', 'kind': 'slider', 'min': -2, 'max': 2},
+            'lens_shift_horizontal': {'path': 'iop/ashift/lens shift (horizontal)', 'kind': 'slider', 'min': -2, 'max': 2},
+            'automatic_cropping': {'path': 'iop/ashift/automatic cropping', 'kind': 'dropdown', 'options': ['off', 'largest area', 'original format']},
+            'lens_model': {'path': 'iop/ashift/lens model', 'kind': 'dropdown', 'options': ['generic', 'specific']},
+            'focal_length': {'path': 'iop/ashift/focal length', 'kind': 'slider', 'min': 1, 'max': 2000, 'unit': 'mm', 'when': {'lens_model': ['specific']}},
+            'crop_factor': {'path': 'iop/ashift/crop factor', 'kind': 'slider', 'min': 0.5, 'max': 10, 'when': {'lens_model': ['specific']}},
+            'aspect_adjust': {'path': 'iop/ashift/aspect adjust', 'kind': 'slider', 'min': 0.5, 'max': 2, 'when': {'lens_model': ['specific']}},
         },
     },
     'atrous': {
@@ -73,6 +86,11 @@ MODULES: dict[str, dict[str, Any]] = {
         'controls': {
             'mode': {'path': 'iop/bilat/mode', 'kind': 'dropdown', 'options': ['bilateral grid', 'local laplacian filter']},
             'detail': {'path': 'iop/bilat/detail', 'kind': 'slider', 'min': -1, 'max': 4, 'default': 0.25, 'unit': '%'},
+            'coarseness': {'path': 'iop/bilat/coarseness', 'kind': 'slider', 'min': 3, 'max': 100, 'when': {'mode': ['bilateral grid']}},
+            'contrast': {'path': 'iop/bilat/contrast', 'kind': 'slider', 'min': 1, 'max': 100, 'when': {'mode': ['bilateral grid']}},
+            'highlights': {'path': 'iop/bilat/highlights', 'kind': 'slider', 'min': 0, 'max': 2, 'when': {'mode': ['local laplacian filter']}},
+            'shadows': {'path': 'iop/bilat/shadows', 'kind': 'slider', 'min': 0, 'max': 2, 'when': {'mode': ['local laplacian filter']}},
+            'midtone_range': {'path': 'iop/bilat/midtone range', 'kind': 'slider', 'min': 0.001, 'max': 1, 'default': 0.5, 'when': {'mode': ['local laplacian filter']}},
         },
     },
     'bloom': {
@@ -92,10 +110,13 @@ MODULES: dict[str, dict[str, Any]] = {
         'controls': {
             'blur_radius': {'path': 'iop/blurs/blur radius', 'kind': 'slider', 'min': 4, 'max': 256, 'default': 8, 'usual': [4, 64], 'unit': 'px'},
             'blur_type': {'path': 'iop/blurs/blur type', 'kind': 'dropdown', 'options': ['lens', 'motion', 'gaussian']},
-            'diaphragm_blades': {'path': 'iop/blurs/diaphragm blades', 'kind': 'slider', 'min': 3, 'max': 11, 'default': 5},
-            'concavity': {'path': 'iop/blurs/concavity', 'kind': 'slider', 'min': 1, 'max': 9, 'default': 1},
-            'linearity': {'path': 'iop/blurs/linearity', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 1},
-            'rotation': {'path': 'iop/blurs/rotation', 'kind': 'slider', 'min': -1.5708, 'max': -0.54664, 'unit': '°'},
+            'diaphragm_blades': {'path': 'iop/blurs/diaphragm blades', 'kind': 'slider', 'min': 3, 'max': 11, 'default': 5, 'when': {'blur_type': ['lens']}},
+            'concavity': {'path': 'iop/blurs/concavity', 'kind': 'slider', 'min': 1, 'max': 9, 'default': 1, 'when': {'blur_type': ['lens']}},
+            'linearity': {'path': 'iop/blurs/linearity', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 1, 'when': {'blur_type': ['lens']}},
+            'rotation': {'path': 'iop/blurs/rotation', 'kind': 'slider', 'min': -1.5708, 'max': 1.5708, 'default': 0, 'unit': 'radians', 'when': {'blur_type': ['lens']}},
+            'direction': {'path': 'iop/blurs/direction', 'kind': 'slider', 'min': -3.14159, 'max': 3.14159, 'unit': 'radians', 'when': {'blur_type': ['motion']}},
+            'curvature': {'path': 'iop/blurs/curvature', 'kind': 'slider', 'min': -2, 'max': 2, 'default': 0, 'when': {'blur_type': ['motion']}},
+            'offset': {'path': 'iop/blurs/offset', 'kind': 'slider', 'min': -1, 'max': 1, 'default': 0, 'when': {'blur_type': ['motion']}},
         },
     },
     'borders': {
@@ -147,7 +168,12 @@ MODULES: dict[str, dict[str, Any]] = {
             'gamut_compression': {'path': 'iop/channelmixerrgb/gamut compression', 'kind': 'slider', 'min': 0, 'max': 12, 'default': 1, 'usual': [0, 4]},
             'clip_negative_rgb_from_gamut': {'path': 'iop/channelmixerrgb/clip negative RGB from gamut', 'kind': 'toggle', 'default': True},
             'adaptation': {'path': 'iop/channelmixerrgb/adaptation', 'kind': 'dropdown', 'options': ['linear Bradford (ICC v4)', 'CAT16 (CIECAM16)', 'non-linear Bradford', 'XYZ', 'none (bypass)']},
-            'illuminant': {'path': 'iop/channelmixerrgb/illuminant', 'kind': 'dropdown', 'options': ['same as pipeline (D50)', 'A (incandescent)', 'D (daylight)', 'E (equi-energy)', 'F (fluorescent)', 'LED (LED light)', 'Planckian (black body)', 'custom', 'as shot in camera']},
+            'illuminant': {'path': 'iop/channelmixerrgb/illuminant', 'kind': 'dropdown', 'options': ['same as pipeline (D50)', 'A (incandescent)', 'D (daylight)', 'E (equi-energy)', 'F (fluorescent)', 'LED (LED light)', 'Planckian (black body)', 'custom', 'as shot in camera'], 'when': {'adaptation': ['linear Bradford (ICC v4)', 'CAT16 (CIECAM16)', 'non-linear Bradford', 'XYZ']}},
+            'temperature': {'path': 'iop/channelmixerrgb/temperature', 'kind': 'slider', 'min': 1667, 'max': 25000, 'unit': 'K', 'when': {'illuminant': ['D (daylight)', 'Planckian (black body)']}},
+            'f_source': {'path': 'iop/channelmixerrgb/F source', 'kind': 'dropdown', 'options': ['F1 (Daylight 6430 K) – medium CRI', 'F2 (Cool White 4230 K) – medium CRI', 'F3 (White 3450 K) – medium CRI', 'F4 (Warm White 2940 K) – medium CRI', 'F5 (Daylight 6350 K) – medium CRI', 'F6 (Lite White 4150 K) – medium CRI', 'F7 (D65 simulator 6500 K) – high CRI', 'F8 (D50 simulator 5000 K) – high CRI', 'F9 (Cool White Deluxe 4150 K) – high CRI', 'F10 (Tuned RGB 5000 K) – low CRI', 'F11 (Tuned RGB 4000 K) – low CRI', 'F12 (Tuned RGB 3000 K) – low CRI'], 'when': {'illuminant': ['F (fluorescent)']}},
+            'led_source': {'path': 'iop/channelmixerrgb/LED source', 'kind': 'dropdown', 'options': ['B1 (Blue 2733 K)', 'B2 (Blue 2998 K)', 'B3 (Blue 4103 K)', 'B4 (Blue 5109 K)', 'B5 (Blue 6598 K)', 'BH1 (Blue-Red hybrid 2851 K)', 'RGB1 (RGB 2840 K)', 'V1 (Violet 2724 K)', 'V2 (Violet 4070 K)'], 'when': {'illuminant': ['LED (LED light)']}},
+            'hue': {'path': 'iop/channelmixerrgb/hue', 'kind': 'slider', 'min': 0, 'max': 360, 'unit': '°', 'when': {'illuminant': ['custom']}},
+            'chroma': {'path': 'iop/channelmixerrgb/chroma', 'kind': 'slider', 'min': 0, 'max': 300, 'usual': [0, 100], 'unit': '%', 'when': {'illuminant': ['custom']}},
         },
     },
     'colorbalance': {
@@ -167,7 +193,7 @@ MODULES: dict[str, dict[str, Any]] = {
         'purpose': 'color grading tools using alpha masks to separate shadows, mid-tones and highlights',
         'masks': True,
         'controls': {
-            'hue_shift': {'path': 'iop/colorbalancergb/hue shift', 'kind': 'slider', 'min': -180, 'max': -44, 'unit': '°'},
+            'hue_shift': {'path': 'iop/colorbalancergb/hue shift', 'kind': 'slider', 'min': -180, 'max': 180, 'unit': '°'},
             'global_vibrance': {'path': 'iop/colorbalancergb/global vibrance', 'kind': 'slider', 'min': -1, 'max': 1, 'default': 0, 'usual': [-0.5, 0.5], 'unit': '%'},
             'contrast': {'path': 'iop/colorbalancergb/contrast', 'kind': 'slider', 'min': -1, 'max': 1, 'default': 0, 'usual': [-0.5, 0.5], 'unit': '%'},
             'global_chroma': {'path': 'iop/colorbalancergb/global chroma', 'kind': 'slider', 'min': -1, 'max': 1, 'default': 0, 'usual': [-0.5, 0.5], 'unit': '%'},
@@ -186,10 +212,10 @@ MODULES: dict[str, dict[str, Any]] = {
             'lift_luminance': {'path': 'iop/colorbalancergb/lift/luminance', 'kind': 'slider', 'min': -1, 'max': 1, 'default': 0, 'unit': '%'},
             'offset_luminance': {'path': 'iop/colorbalancergb/offset/luminance', 'kind': 'slider', 'min': -1, 'max': 1, 'default': 0, 'usual': [-0.05, 0.05], 'unit': '%'},
             'power_luminance': {'path': 'iop/colorbalancergb/power/luminance', 'kind': 'slider', 'min': -1, 'max': 1, 'default': 0, 'usual': [-0.25, 0.25], 'unit': '%'},
-            'gain_hue': {'path': 'iop/colorbalancergb/gain/hue', 'kind': 'slider', 'min': 0, 'max': 304},
-            'lift_hue': {'path': 'iop/colorbalancergb/lift/hue', 'kind': 'slider', 'min': 0, 'max': 304},
-            'offset_hue': {'path': 'iop/colorbalancergb/offset/hue', 'kind': 'slider', 'min': 0, 'max': 304},
-            'power_hue': {'path': 'iop/colorbalancergb/power/hue', 'kind': 'slider', 'min': 0, 'max': 304},
+            'gain_hue': {'path': 'iop/colorbalancergb/gain/hue', 'kind': 'slider', 'min': 0, 'max': 360, 'unit': '°'},
+            'lift_hue': {'path': 'iop/colorbalancergb/lift/hue', 'kind': 'slider', 'min': 0, 'max': 360, 'unit': '°'},
+            'offset_hue': {'path': 'iop/colorbalancergb/offset/hue', 'kind': 'slider', 'min': 0, 'max': 360, 'unit': '°'},
+            'power_hue': {'path': 'iop/colorbalancergb/power/hue', 'kind': 'slider', 'min': 0, 'max': 360, 'unit': '°'},
             'gain_chroma': {'path': 'iop/colorbalancergb/gain/chroma', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0, 'usual': [0, 0.2], 'unit': '%'},
             'lift_chroma': {'path': 'iop/colorbalancergb/lift/chroma', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0, 'usual': [0, 0.5], 'unit': '%'},
             'offset_chroma': {'path': 'iop/colorbalancergb/offset/chroma', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0, 'usual': [0, 0.01], 'unit': '%'},
@@ -242,6 +268,8 @@ MODULES: dict[str, dict[str, Any]] = {
             'pull_width': {'path': 'iop/colorharmonizer/pull width', 'kind': 'slider', 'min': 0.25, 'max': 4, 'default': 1},
             'neutral_color_protection': {'path': 'iop/colorharmonizer/neutral color protection', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0.5},
             'smoothing': {'path': 'iop/colorharmonizer/smoothing', 'kind': 'slider', 'min': 0, 'max': 2, 'default': 0},
+            'anchor_hue': {'path': 'iop/colorharmonizer/anchor hue', 'kind': 'slider', 'min': 0, 'max': 360, 'unit': '°', 'when': {'harmony_rule': ['monochromatic', 'analogous', 'analogous complementary', 'complementary', 'split complementary', 'dyad', 'triad', 'tetrad', 'square']}},
+            'nodes': {'path': 'iop/colorharmonizer/nodes', 'kind': 'slider', 'min': 2, 'max': 4, 'default': 4, 'when': {'harmony_rule': ['custom']}},
         },
     },
     'colorize': {
@@ -305,6 +333,11 @@ MODULES: dict[str, dict[str, Any]] = {
             'color_smoothing': {'path': 'iop/demosaic/color smoothing', 'kind': 'dropdown', 'options': ['disabled', 'once', 'twice', 'three times', 'four times', 'five times']},
             'match_greens': {'path': 'iop/demosaic/match greens', 'kind': 'dropdown', 'options': ['disabled', 'local average', 'full average', 'full and local average']},
             'capture_sharpen': {'path': 'iop/demosaic/capture sharpen', 'kind': 'toggle', 'default': False},
+            'iterations': {'path': 'iop/demosaic/iterations', 'kind': 'slider', 'min': 1, 'max': 25, 'default': 8, 'when': {'capture_sharpen': [True]}},
+            'radius': {'path': 'iop/demosaic/radius', 'kind': 'slider', 'min': 0, 'max': 1.5, 'default': 0, 'when': {'capture_sharpen': [True]}},
+            'contrast_sensitivity': {'path': 'iop/demosaic/contrast sensitivity', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0.4, 'when': {'capture_sharpen': [True]}},
+            'corner_boost': {'path': 'iop/demosaic/corner boost', 'kind': 'slider', 'min': 0, 'max': 1.5, 'default': 0, 'when': {'capture_sharpen': [True]}},
+            'sharp_center': {'path': 'iop/demosaic/sharp center', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0, 'when': {'capture_sharpen': [True]}, 'also': 'corner boost above 0'},
         },
     },
     'denoiseprofile': {
@@ -315,6 +348,14 @@ MODULES: dict[str, dict[str, Any]] = {
             'whitebalance_adaptive_transform': {'path': 'iop/denoiseprofile/whitebalance-adaptive transform', 'kind': 'toggle', 'default': True},
             'mode': {'path': 'iop/denoiseprofile/mode', 'kind': 'dropdown', 'options': ['non-local means', 'non-local means auto', 'wavelets', 'wavelets auto', 'compute variance'], 'more_options': True},
             'strength': {'path': 'iop/denoiseprofile/strength', 'kind': 'slider', 'min': 0.001, 'max': 1000},
+            'patch_size': {'path': 'iop/denoiseprofile/patch size', 'kind': 'slider', 'min': 0, 'max': 12, 'when': {'mode': ['non-local means']}},
+            'search_radius': {'path': 'iop/denoiseprofile/search radius', 'kind': 'slider', 'min': 1, 'max': 30, 'when': {'mode': ['non-local means']}},
+            'scattering': {'path': 'iop/denoiseprofile/scattering', 'kind': 'slider', 'min': 0, 'max': 20, 'when': {'mode': ['non-local means']}},
+            'central_pixel_weight': {'path': 'iop/denoiseprofile/central pixel weight', 'kind': 'slider', 'min': 0, 'max': 10, 'when': {'mode': ['non-local means', 'non-local means auto']}},
+            'adjust_autoset_parameters': {'path': 'iop/denoiseprofile/adjust autoset parameters', 'kind': 'slider', 'min': 0, 'max': 1000, 'when': {'mode': ['non-local means auto', 'wavelets auto']}},
+            'preserve_shadows': {'path': 'iop/denoiseprofile/preserve shadows', 'kind': 'slider', 'min': 0, 'max': 1.8, 'when': {'mode': ['non-local means', 'wavelets', 'compute variance']}},
+            'bias_correction': {'path': 'iop/denoiseprofile/bias correction', 'kind': 'slider', 'min': -1000, 'max': 100, 'when': {'mode': ['non-local means', 'wavelets', 'compute variance']}},
+            'color_mode': {'path': 'iop/denoiseprofile/color mode', 'kind': 'dropdown', 'options': ['RGB', 'Y0U0V0'], 'when': {'mode': ['wavelets', 'wavelets auto']}},
         },
     },
     'diffuse': {
@@ -345,6 +386,7 @@ MODULES: dict[str, dict[str, Any]] = {
         'masks': True,
         'controls': {
             'method': {'path': 'iop/dither/method', 'kind': 'dropdown', 'options': ['random', 'Floyd-Steinberg 1-bit B&W', 'Floyd-Steinberg 1-bit RGB', 'Floyd-Steinberg 2-bit gray', 'Floyd-Steinberg 2-bit RGB', 'Floyd-Steinberg 4-bit gray', 'Floyd-Steinberg 4-bit RGB', 'Floyd-Steinberg 6-bit gray', 'Floyd-Steinberg 8-bit RGB', 'Floyd-Steinberg 16-bit RGB', 'Floyd-Steinberg auto', 'posterize 2 levels per channel', 'posterize 3 levels per channel', 'posterize 4 levels per channel', 'posterize 5 levels per channel', 'posterize 6 levels per channel', 'posterize 7 levels per channel', 'posterize 8 levels per channel']},
+            'damping': {'path': 'iop/dither/damping', 'kind': 'slider', 'min': -200, 'max': 0, 'unit': 'dB', 'when': {'method': ['random']}},
         },
     },
     'enlargecanvas': {
@@ -400,6 +442,10 @@ MODULES: dict[str, dict[str, Any]] = {
             'iterations_of_high_quality_reconstruction': {'path': 'iop/filmicrgb/iterations of high-quality reconstruction', 'kind': 'slider', 'min': 0, 'max': 10, 'default': 1},
             'add_noise_in_highlights': {'path': 'iop/filmicrgb/add noise in highlights', 'kind': 'slider', 'min': 0, 'max': 6, 'default': 0.2},
             'type_of_noise': {'path': 'iop/filmicrgb/type of noise', 'kind': 'dropdown', 'options': ['uniform', 'gaussian', 'poissonian']},
+            'middle_gray_luminance': {'path': 'iop/filmicrgb/middle gray luminance', 'kind': 'slider', 'min': 0, 'max': 100, 'default': 18.45, 'when': {'use_custom_middle_gray_values': [True]}},
+            'target_middle_gray': {'path': 'iop/filmicrgb/target middle gray', 'kind': 'slider', 'min': 1, 'max': 50, 'default': 18.45, 'when': {'use_custom_middle_gray_values': [True]}},
+            'hardness': {'path': 'iop/filmicrgb/hardness', 'kind': 'slider', 'min': 1, 'max': 10, 'default': 4, 'when': {'auto_adjust_hardness': [False]}},
+            'preserve_chrominance': {'path': 'iop/filmicrgb/preserve chrominance', 'kind': 'dropdown', 'options': ['no', 'max RGB', 'luminance Y', 'RGB power norm', 'RGB euclidean norm', 'RGB euclidean norm (legacy)'], 'list_varies': True, 'when': {'color_science': ['v3 (2019)', 'v4 (2020)', 'v5 (2021)', 'v6 (2022)']}},
         },
     },
     'graduatednd': {
@@ -409,7 +455,7 @@ MODULES: dict[str, dict[str, Any]] = {
         'controls': {
             'density': {'path': 'iop/graduatednd/density', 'kind': 'slider', 'min': -8, 'max': 8, 'default': 1, 'unit': 'EV'},
             'hardness': {'path': 'iop/graduatednd/hardness', 'kind': 'slider', 'min': 0, 'max': 100, 'default': 0, 'unit': '%'},
-            'rotation': {'path': 'iop/graduatednd/rotation', 'kind': 'slider', 'min': -180, 'max': -44, 'unit': '°'},
+            'rotation': {'path': 'iop/graduatednd/rotation', 'kind': 'slider', 'min': -180, 'max': 180, 'unit': '°'},
             'saturation': {'path': 'iop/graduatednd/saturation', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0, 'unit': '%'},
             'hue': {'path': 'iop/graduatednd/hue', 'kind': 'slider', 'min': 0, 'max': 1, 'unit': 'turn of the colour wheel (degrees / 360)'},
         },
@@ -441,6 +487,14 @@ MODULES: dict[str, dict[str, Any]] = {
         'controls': {
             'method': {'path': 'iop/highlights/method', 'kind': 'dropdown', 'options': ['inpaint opposed', 'reconstruct in LCh', 'clip highlights', 'segmentation based', 'guided laplacians', 'reconstruct color'], 'more_options': True},
             'clipping_threshold': {'path': 'iop/highlights/clipping threshold', 'kind': 'slider', 'min': 0, 'max': 2, 'default': 1},
+            'combine': {'path': 'iop/highlights/combine', 'kind': 'slider', 'min': 0, 'max': 8, 'default': 2, 'when': {'method': ['segmentation based']}},
+            'candidating': {'path': 'iop/highlights/candidating', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0.4, 'when': {'method': ['segmentation based']}},
+            'rebuild': {'path': 'iop/highlights/rebuild', 'kind': 'dropdown', 'options': ['off', 'generic', 'flat generic', 'small segments', 'large segments', 'flat small segments', 'flat large segments'], 'when': {'method': ['segmentation based']}},
+            'strength': {'path': 'iop/highlights/strength', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0, 'when': {'method': ['segmentation based'], 'rebuild': ['generic', 'flat generic', 'small segments', 'large segments', 'flat small segments', 'flat large segments']}},
+            'noise_level': {'path': 'iop/highlights/noise level', 'kind': 'slider', 'min': 0, 'max': 0.5, 'default': 0, 'when': {'method': ['segmentation based', 'guided laplacians']}, 'also': 'with segmentation based, rebuild must not be off'},
+            'iterations': {'path': 'iop/highlights/iterations', 'kind': 'slider', 'min': 1, 'max': 256, 'default': 30, 'when': {'method': ['guided laplacians']}},
+            'inpaint_a_flat_color': {'path': 'iop/highlights/inpaint a flat color', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0, 'when': {'method': ['guided laplacians']}},
+            'diameter_of_reconstruction': {'path': 'iop/highlights/diameter of reconstruction', 'kind': 'dropdown', 'options': ['2 px', '4 px', '8 px', '16 px', '32 px', '64 px', '128 px (slow)', '256 px (slow)', '512 px (very slow)', '1024 px (very slow)', '2048 px (insanely slow)', '4096 px (insanely slow)'], 'when': {'method': ['guided laplacians']}},
         },
     },
     'highpass': {
@@ -470,13 +524,13 @@ MODULES: dict[str, dict[str, Any]] = {
         'masks': True,
         'controls': {
             'correction_method': {'path': 'iop/lens/correction method', 'kind': 'dropdown', 'options': ['embedded metadata', 'Lensfun database', 'only manual vignette'], 'list_varies': True},
-            'corrections': {'path': 'iop/lens/corrections', 'kind': 'dropdown', 'options': ['none', 'all', 'distortion & TCA', 'distortion & vignetting', 'TCA & vignetting', 'only distortion', 'only TCA', 'only vignetting']},
+            'corrections': {'path': 'iop/lens/corrections', 'kind': 'dropdown', 'options': ['none', 'all', 'distortion & TCA', 'distortion & vignetting', 'TCA & vignetting', 'only distortion', 'only TCA', 'only vignetting'], 'when': {'correction_method': ['embedded metadata', 'Lensfun database']}},
             'target_geometry': {'path': 'iop/lens/target geometry', 'kind': 'dropdown', 'options': ['rectilinear', 'fisheye', 'panoramic', 'equirectangular', 'orthographic', 'stereographic', 'equisolid angle', 'Thoby fisheye']},
             'scale': {'path': 'iop/lens/scale', 'kind': 'slider', 'min': 0.1, 'max': 2, 'default': 1},
             'mode': {'path': 'iop/lens/mode', 'kind': 'dropdown', 'options': ['correct', 'distort']},
             'tca_override': {'path': 'iop/lens/TCA override', 'kind': 'toggle', 'default': False},
-            'tca_red': {'path': 'iop/lens/TCA red', 'kind': 'slider', 'min': 0.99, 'max': 1.01, 'default': 1},
-            'tca_blue': {'path': 'iop/lens/TCA blue', 'kind': 'slider', 'min': 0.99, 'max': 1.01, 'default': 1},
+            'tca_red': {'path': 'iop/lens/TCA red', 'kind': 'slider', 'min': 0.99, 'max': 1.01, 'default': 1, 'when': {'correction_method': ['Lensfun database'], 'tca_override': [True]}},
+            'tca_blue': {'path': 'iop/lens/TCA blue', 'kind': 'slider', 'min': 0.99, 'max': 1.01, 'default': 1, 'when': {'correction_method': ['Lensfun database'], 'tca_override': [True]}},
             'fine_tune_distortion': {'path': 'iop/lens/fine-tune/distortion', 'kind': 'slider', 'min': 0, 'max': 2, 'default': 1},
             'fine_tune_vignetting': {'path': 'iop/lens/fine-tune/vignetting', 'kind': 'slider', 'min': 0, 'max': 2, 'default': 1},
             'fine_tune_tca_red': {'path': 'iop/lens/fine-tune/TCA red', 'kind': 'slider', 'min': 0, 'max': 2, 'default': 1},
@@ -531,6 +585,20 @@ MODULES: dict[str, dict[str, Any]] = {
         'controls': {
             'd_max': {'path': 'iop/negadoctor/D max', 'kind': 'slider', 'min': 0.1, 'max': 6},
             'film_stock': {'path': 'iop/negadoctor/film stock', 'kind': 'dropdown', 'options': ['black and white film', 'color film']},
+            'd_min_red_component': {'path': 'iop/negadoctor/D min red component', 'kind': 'slider', 'min': 0, 'max': 1.5},
+            'd_min_green_component': {'path': 'iop/negadoctor/D min green component', 'kind': 'slider', 'min': 0, 'max': 1.5, 'when': {'film_stock': ['color film']}},
+            'd_min_blue_component': {'path': 'iop/negadoctor/D min blue component', 'kind': 'slider', 'min': 0, 'max': 1.5, 'when': {'film_stock': ['color film']}},
+            'scan_exposure_bias': {'path': 'iop/negadoctor/scan exposure bias', 'kind': 'slider', 'min': -1, 'max': 1},
+            'shadows_red_offset': {'path': 'iop/negadoctor/shadows red offset', 'kind': 'slider', 'min': 0.25, 'max': 2},
+            'shadows_green_offset': {'path': 'iop/negadoctor/shadows green offset', 'kind': 'slider', 'min': 0.25, 'max': 2},
+            'shadows_blue_offset': {'path': 'iop/negadoctor/shadows blue offset', 'kind': 'slider', 'min': 0.25, 'max': 2},
+            'illuminant_red_gain': {'path': 'iop/negadoctor/illuminant red gain', 'kind': 'slider', 'min': 0.25, 'max': 2},
+            'illuminant_green_gain': {'path': 'iop/negadoctor/illuminant green gain', 'kind': 'slider', 'min': 0.25, 'max': 2},
+            'illuminant_blue_gain': {'path': 'iop/negadoctor/illuminant blue gain', 'kind': 'slider', 'min': 0.25, 'max': 2},
+            'paper_black_density_correction': {'path': 'iop/negadoctor/paper black (density correction)', 'kind': 'slider', 'min': -0.5, 'max': 0.5},
+            'paper_grade_gamma': {'path': 'iop/negadoctor/paper grade (gamma)', 'kind': 'slider', 'min': 1, 'max': 8},
+            'paper_gloss_specular_highlights': {'path': 'iop/negadoctor/paper gloss (specular highlights)', 'kind': 'slider', 'min': 0.0001, 'max': 1},
+            'print_exposure_adjustment': {'path': 'iop/negadoctor/print exposure adjustment', 'kind': 'slider', 'min': -1, 'max': 1},
         },
     },
     'nlmeans': {
@@ -549,7 +617,7 @@ MODULES: dict[str, dict[str, Any]] = {
         'purpose': 'adjustment of the RGB color primaries for color grading',
         'masks': True,
         'controls': {
-            'tint_hue': {'path': 'iop/primaries/tint hue', 'kind': 'slider', 'min': -3.1416, 'max': 1.0245, 'unit': '°'},
+            'tint_hue': {'path': 'iop/primaries/tint hue', 'kind': 'slider', 'min': -3.1416, 'max': 3.1416, 'unit': 'radians'},
             'tint_purity': {'path': 'iop/primaries/tint purity', 'kind': 'slider', 'min': 0, 'max': 0.99, 'default': 0, 'usual': [0, 0.2], 'unit': '%'},
         },
     },
@@ -583,7 +651,7 @@ MODULES: dict[str, dict[str, Any]] = {
         'controls': {
             'mode': {'path': 'iop/rgbcurve/mode', 'kind': 'dropdown', 'options': ['RGB, linked channels', 'RGB, independent channels']},
             'compensate_middle_gray': {'path': 'iop/rgbcurve/compensate middle gray', 'kind': 'toggle'},
-            'preserve_colors': {'path': 'iop/rgbcurve/preserve colors', 'kind': 'dropdown', 'options': ['none', 'luminance', 'max RGB', 'average RGB', 'sum RGB', 'norm RGB', 'basic power']},
+            'preserve_colors': {'path': 'iop/rgbcurve/preserve colors', 'kind': 'dropdown', 'options': ['none', 'luminance', 'max RGB', 'average RGB', 'sum RGB', 'norm RGB', 'basic power'], 'when': {'mode': ['RGB, linked channels']}},
         },
     },
     'rgblevels': {
@@ -592,7 +660,7 @@ MODULES: dict[str, dict[str, Any]] = {
         'masks': True,
         'controls': {
             'mode': {'path': 'iop/rgblevels/mode', 'kind': 'dropdown', 'options': ['RGB, linked channels', 'RGB, independent channels']},
-            'preserve_colors': {'path': 'iop/rgblevels/preserve colors', 'kind': 'dropdown', 'options': ['none', 'luminance', 'max RGB', 'average RGB', 'sum RGB', 'norm RGB', 'basic power']},
+            'preserve_colors': {'path': 'iop/rgblevels/preserve colors', 'kind': 'dropdown', 'options': ['none', 'luminance', 'max RGB', 'average RGB', 'sum RGB', 'norm RGB', 'basic power'], 'when': {'mode': ['RGB, linked channels']}},
         },
     },
     'shadhi': {
@@ -628,7 +696,7 @@ MODULES: dict[str, dict[str, Any]] = {
             'contrast': {'path': 'iop/sigmoid/contrast', 'kind': 'slider', 'min': 0.1, 'max': 10, 'default': 1.5},
             'skew': {'path': 'iop/sigmoid/skew', 'kind': 'slider', 'min': -1, 'max': 1, 'default': 0},
             'color_processing': {'path': 'iop/sigmoid/color processing', 'kind': 'dropdown', 'options': ['per channel', 'RGB ratio']},
-            'preserve_hue': {'path': 'iop/sigmoid/preserve hue', 'kind': 'slider', 'min': 0, 'max': 100, 'default': 100, 'unit': '%'},
+            'preserve_hue': {'path': 'iop/sigmoid/preserve hue', 'kind': 'slider', 'min': 0, 'max': 100, 'default': 100, 'unit': '%', 'when': {'color_processing': ['per channel']}},
             'base_primaries': {'path': 'iop/sigmoid/base primaries', 'kind': 'dropdown', 'options': ['working profile', 'Rec2020', 'Display P3', 'Adobe RGB (compatible)', 'sRGB']},
             'primaries_recover_purity': {'path': 'iop/sigmoid/primaries/recover purity', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0},
             'target_black': {'path': 'iop/sigmoid/target black', 'kind': 'slider', 'min': 0, 'max': 15, 'default': 0.0152},
@@ -694,7 +762,7 @@ MODULES: dict[str, dict[str, Any]] = {
             'whites': {'path': 'iop/toneequal/whites', 'kind': 'slider', 'min': -2, 'max': 2, 'default': 0, 'unit': 'EV'},
             'speculars': {'path': 'iop/toneequal/speculars', 'kind': 'slider', 'min': -2, 'max': 2, 'default': 0, 'unit': 'EV'},
             'mask_exposure_compensation': {'path': 'iop/toneequal/mask exposure compensation', 'kind': 'slider', 'min': -16, 'max': 16, 'default': 0, 'usual': [-4, 4], 'unit': 'EV'},
-            'mask_contrast_compensation': {'path': 'iop/toneequal/mask contrast compensation', 'kind': 'slider', 'min': -16, 'max': 16, 'default': 0, 'usual': [-2, 2], 'unit': 'EV'},
+            'mask_contrast_compensation': {'path': 'iop/toneequal/mask contrast compensation', 'kind': 'slider', 'min': -16, 'max': 16, 'default': 0, 'usual': [-2, 2], 'unit': 'EV', 'when': {'preserve_details': ['guided filter', 'EIGF']}},
             'preserve_details': {'path': 'iop/toneequal/preserve details', 'kind': 'dropdown', 'options': ['no', 'averaged guided filter', 'guided filter', 'averaged EIGF', 'EIGF']},
             'simple_0_ev': {'path': 'iop/toneequal/simple/+0 EV', 'kind': 'slider', 'min': -2, 'max': 2, 'unit': 'EV'},
             'simple_1_ev': {'path': 'iop/toneequal/simple/-1 EV', 'kind': 'slider', 'min': -2, 'max': 2, 'unit': 'EV'},
@@ -706,6 +774,9 @@ MODULES: dict[str, dict[str, Any]] = {
             'simple_7_ev': {'path': 'iop/toneequal/simple/-7 EV', 'kind': 'slider', 'min': -2, 'max': 2, 'unit': 'EV'},
             'simple_8_ev': {'path': 'iop/toneequal/simple/-8 EV', 'kind': 'slider', 'min': -2, 'max': 2, 'unit': 'EV'},
             'luminance_estimator': {'path': 'iop/toneequal/luminance estimator', 'kind': 'dropdown', 'options': ['RGB average', 'HSL lightness', 'HSV value / RGB max', 'RGB sum', 'RGB euclidean norm', 'RGB power norm', 'RGB geometric mean']},
+            'filter_diffusion': {'path': 'iop/toneequal/filter diffusion', 'kind': 'slider', 'min': 1, 'max': 20, 'default': 1, 'when': {'preserve_details': ['averaged guided filter', 'guided filter', 'averaged EIGF', 'EIGF']}},
+            'smoothing_diameter': {'path': 'iop/toneequal/smoothing diameter', 'kind': 'slider', 'min': 0.01, 'max': 100, 'default': 5, 'when': {'preserve_details': ['averaged guided filter', 'guided filter', 'averaged EIGF', 'EIGF']}},
+            'mask_quantization': {'path': 'iop/toneequal/mask quantization', 'kind': 'slider', 'min': 0, 'max': 2, 'default': 0, 'when': {'preserve_details': ['averaged guided filter', 'guided filter', 'averaged EIGF', 'EIGF']}},
         },
     },
     'velvia': {
@@ -729,6 +800,8 @@ MODULES: dict[str, dict[str, Any]] = {
             'shape': {'path': 'iop/vignette/shape', 'kind': 'slider', 'min': 0, 'max': 5, 'default': 1},
             'automatic_ratio': {'path': 'iop/vignette/automatic ratio', 'kind': 'toggle', 'default': False},
             'dithering': {'path': 'iop/vignette/dithering', 'kind': 'dropdown', 'options': ['off', '8-bit output', '16-bit output']},
+            'horizontal_center': {'path': 'iop/vignette/horizontal center', 'kind': 'slider', 'min': -1, 'max': 1},
+            'vertical_center': {'path': 'iop/vignette/vertical center', 'kind': 'slider', 'min': -1, 'max': 1},
         },
     },
     'watermark': {
@@ -742,6 +815,8 @@ MODULES: dict[str, dict[str, Any]] = {
             'scale_on': {'path': 'iop/watermark/scale on', 'kind': 'dropdown', 'options': ['image', 'larger border', 'smaller border', 'height', 'advanced options']},
             'x_offset': {'path': 'iop/watermark/x offset', 'kind': 'slider', 'min': -1, 'max': 1, 'default': 0},
             'y_offset': {'path': 'iop/watermark/y offset', 'kind': 'slider', 'min': -1, 'max': 1, 'default': 0},
+            'scale_marker_to': {'path': 'iop/watermark/scale marker to', 'kind': 'dropdown', 'options': ['image width', 'image height', 'larger image border', 'smaller image border'], 'when': {'scale_on': ['advanced options']}},
+            'scale_marker_reference': {'path': 'iop/watermark/scale marker reference', 'kind': 'dropdown', 'options': ['marker width', 'marker height'], 'when': {'scale_on': ['advanced options']}},
         },
     },
 }
