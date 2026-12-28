@@ -1823,6 +1823,48 @@ MAX_INSTANCE = 9
 INSTANCE_NAME_MAX = 40
 
 
+# Modules left switched on when rendering "the picture as a module sees it" (`input_view`): the ones
+# that change the frame (so preview fractions still land on the same subject), the conversions darktable
+# cannot render without, and the raw stage.
+_INPUT_VIEW_KEEP = frozenset(
+    "rawprepare invert temperature rasterfile highlights cacorrect hotpixels rawdenoise demosaic rotatepixels "
+    "scalepixels lens ashift flip enlargecanvas clipping liquify crop borders colorin finalscale colorout gamma "
+    "mask_manager".split())
+
+
+def input_view(sidecar: Sidecar, operation: str, instance: int = 0) -> dict[str, Any]:
+    """Change `sidecar` so that it renders the INPUT of a module: the module itself and everything that
+    runs after it is switched off, apart from framing and the fixed colour conversions. That picture
+    is what the module's parametric mask looks at. Returns the modules that were switched off."""
+    order = sidecar.iop_order_list()
+    names = [name for name, _number in order]
+    if (operation, instance) not in order:
+        if operation not in names:
+            raise MaskError("unknown_module", f"'{operation}' is not a module of this photo's pipeline")
+        raise MaskError("unknown_instance", f"{operation} has no instance {instance} on this photo",
+                        hint="instance 0 is the module itself; add_module_instance returns the number of each extra one.")
+    at = order.index((operation, instance))
+    if "demosaic" in names and at <= names.index("demosaic"):
+        raise MaskError("raw_module", f"{operation} works on raw sensor data, which has no tones or colours "
+                                      "to measure yet")
+    keep = _INPUT_VIEW_KEEP
+    if "colorin" in names and at < names.index("colorin"):
+        # On a raw, exposure and its neighbours run before the input profile. Their masks read the
+        # camera's white-balanced colours, where a grey is a grey; rendered without colour
+        # calibration the same data shows the uncorrected cast of the reference white balance
+        # (measured live: hues 60-100 degrees away from what the mask selects). Keeping the
+        # calibration on gives the colours the mask works with.
+        keep = keep | {"channelmixerrgb"}
+    later = set(order[at:])
+    active: dict[tuple[str, int], bool] = {}
+    for item in sidecar.active_history():
+        key = (item.operation, item.multi_priority)
+        if key in later and item.operation not in keep:
+            active[key] = item.enabled
+            item.element.set(_DT + "enabled", "0")
+    return {"switched_off": sorted({name for (name, _number), on in active.items() if on})}
+
+
 def _exposure_settings(params: bytes, modversion: int, settings: dict[str, Any]) -> bytes:
     """Apply `exposure` (EV) and `black` (black level correction) to exposure's parameter blob.
 

@@ -702,6 +702,103 @@ def get_preview(max_size: int = 1024, grid: bool = False, region: list[float] | 
     return Image(data=_annotated_preview(max_size, grid, box, modules), format="jpeg")
 
 
+@mcp.tool()
+def measure_photo(points: list[list[float]] | None = None,
+                  regions: list[list[float]] | None = None,
+                  as_seen_by: str = "", instance: int = 0) -> dict[str, Any]:
+    """Measure the open photo's current edit in numbers: how bright it is, what is clipped, and the
+    brightness and colour at chosen places. Use it to decide and to verify instead of judging a
+    small preview by eye, and to get exact values for `add_parametric_mask`.
+
+    Always returned, for the whole picture (`overall`):
+    - `luminance`: mean and percentiles p1..p99 on the 0-100 scale (0 black, ~46 mid grey, 100 white);
+      p50 is the median, p1 / p99 the darkest / brightest tones present.
+    - `histogram_pct`: share of the picture in each tenth of that scale (10 numbers, dark to bright).
+    - `clipped_highlights_pct` / `clipped_shadows_pct`: share of pixels blown to white in at least one
+      channel / crushed to black.
+    - `average_colour`, and `assessment`: plain findings such as "highlights are clipped in 3.1% of the
+      picture" or "dark overall" (empty when nothing stands out).
+    points: [[x, y], ...] (preview fractions, as for `add_mask`; up to 30). Each returns the `rgb`
+    there (average of a small patch) with its `luminance` (0-100), `hue` (colour-wheel degrees; null
+    for a neutral grey) and `chroma` (0-100).
+    regions: [[x0, y0, x1, y1], ...] (up to 12). Each returns luminance mean / p5 / p50 / p95, clipping,
+    the average colour, and `hue_range` (low, high: where about 90% of its coloured pixels sit).
+
+    luminance, hue and chroma are in the units `add_parametric_mask` takes: to select "tones like this
+    sky", measure a region on it and pass its p5..p95 as the luminance range, or its `hue_range`
+    low..high as the hue range.
+
+    as_seen_by: a module name ("exposure", "color balance rgb", ...; `instance` picks one of several).
+    By default the numbers describe the FINISHED picture. A parametric mask looks at its module's
+    INPUT instead, and on a raw photo the two differ a lot: the tone mapper (sigmoid, filmic, agx)
+    and the base exposure run later, so highlights that read 84 in the finished picture were 74
+    where exposure saw them (and colour strength differed more: thresholds taken from the finished
+    picture picked the wrong pixels on a quarter of a test raw, against 5% with `as_seen_by`). With
+    `as_seen_by` the photo is rendered with that module and everything after it switched off
+    (framing kept; the live edit is not touched), so every number is what that module's mask
+    compares against. Use it whenever the reading is for `add_parametric_mask` on a raw photo or
+    under a strong grade; it takes a few seconds longer and needs darktable-cli. The result then
+    carries `as_seen_by` (with the modules `switched_off`) and no `assessment`. On an unedited
+    JPEG both views are the same.
+    Typical uses: before/after numbers for an exposure change, checking that highlights are not
+    clipped before export, comparing a face's brightness across photos of a set.
+    """
+    import io
+    from PIL import Image as PILImage
+
+    from . import measure
+
+    try:
+        spots = measure.validate_points(points)
+        boxes = measure.validate_regions(regions)
+    except ValueError as exc:
+        return {"ok": False, "error": "bad_request", "message": str(exc)}
+    if not isinstance(as_seen_by, str):
+        return {"ok": False, "error": "bad_request", "message": "as_seen_by must be a module name"}
+    operation = None
+    if as_seen_by.strip():
+        operation, error = _operation(as_seen_by)
+        error = error or _bad_instance(instance)
+        if error:
+            return error
+    try:
+        if operation:
+            image, view = _render_input_view(operation, instance)
+        else:
+            image, view = PILImage.open(io.BytesIO(_render_preview(1024))), None
+        result = measure.measure(image, spots, boxes)
+        if view is not None:
+            del result["assessment"]   # "dark overall" would describe a working stage, not the photo
+            result["as_seen_by"] = view
+        result["measured_at"] = {"width": image.width, "height": image.height}
+        return {"ok": True, "result": result}
+    except masks.MaskError as exc:
+        return _mask_error(exc)
+    except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
+        return _error_payload(exc)
+
+
+def _render_input_view(operation: str, instance: int):
+    """The open photo as `operation` receives it, rendered headlessly from a changed copy of its
+    sidecar, and a description of that view. The live edit and its sidecar are left alone."""
+    info = bridge.call("sidecar_info", timeout=90)
+    if not isinstance(info, dict) or info.get("error"):
+        raise RuntimeError(info.get("error") if isinstance(info, dict) else "unexpected reply from darktable")
+    sidecar = _load_sidecar(info, str(info.get("filename", "the photo")))
+    view = masks.input_view(sidecar, operation, instance)
+    fd, tmp = tempfile.mkstemp(suffix=".xmp", prefix="dtmcp_view_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(sidecar.to_text())
+        image = _render_headless_image(info, 1024, Path(tmp), what="the module's input")
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return image, {"module": operation, "instance": instance, **view}
+
+
 def _render_preview(size: int) -> bytes:
     """Ask darktable for a JPEG of the current edit, `size` px on the long edge."""
     fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="dtmcp_preview_")
@@ -781,7 +878,7 @@ def _open_photo() -> dict[str, Any]:
     return image
 
 
-def _render_headless_image(photo: dict[str, Any], size: int, xmp: Path | None):
+def _render_headless_image(photo: dict[str, Any], size: int, xmp: Path | None, what: str = "the before image"):
     """Render the photo's file with darktable-cli in its own private config and an in-memory
     library, so the live session, its library and its sidecar are never touched. `xmp` is the
     edit to apply; None renders the file with no edit at all (darktable's default rendering)."""
@@ -806,9 +903,9 @@ def _render_headless_image(photo: dict[str, Any], size: int, xmp: Path | None):
         picture.load()
         return picture
     except FileNotFoundError as exc:
-        raise RuntimeError(f"cannot render the before image: {exc}") from exc
+        raise RuntimeError(f"cannot render {what}: {exc}") from exc
     except headless.RenderError as exc:
-        raise RuntimeError(f"darktable-cli failed to render the before image: {exc} {exc.output}".strip()) from exc
+        raise RuntimeError(f"darktable-cli failed to render {what}: {exc} {exc.output}".strip()) from exc
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
