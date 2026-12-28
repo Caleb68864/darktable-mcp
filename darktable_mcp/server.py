@@ -23,6 +23,7 @@ from . import framing
 from . import history
 from . import lens as lens_data
 from . import masks
+from . import mixer
 from . import module_catalog
 from . import overlay
 from . import playbooks
@@ -2202,6 +2203,50 @@ def lens_correction(find: str = "", lens: str = "", camera: str = "", focal_leng
         return enabled
     return _sidecar_edit(lambda sidecar, _geometry: lens_data.write(
         sidecar, data, lens=lens, camera=camera, focal_length=focal_length, aperture=aperture, distance=distance))
+
+
+@mcp.tool()
+def channel_mixer(red: list[float] | None = None, green: list[float] | None = None,
+                  blue: list[float] | None = None, grey: list[float] | None = None) -> dict[str, Any]:
+    """Mix the colour channels, or turn the photo black-and-white with chosen channel weights: the
+    R, G, B and gray tabs of darktable's color calibration module.
+
+    grey: [from_red, from_green, from_blue] makes the photo BLACK-AND-WHITE; the numbers say how much
+    each colour contributes to the brightness (they are scaled to add up to 1, so overall brightness
+    holds). This is how a coloured filter on black-and-white film works: a channel with a high
+    number makes things of that colour light, a low or negative one makes them dark. Examples:
+    - neutral, as the eye sees brightness: [0.22, 0.72, 0.06]
+    - dramatic dark blue sky, light skin (red filter): [0.9, 0.3, -0.2]
+    - milder sky, natural skin (orange/yellow filter): [0.5, 0.5, 0.0]
+    - light foliage, darker skin and lips (green filter): [0.1, 0.8, 0.1]
+    - pale hazy look, dark reds (blue filter): [0.0, 0.2, 0.8]
+    grey=[0, 0, 0] returns to colour.
+    red / green / blue: [from_red, from_green, from_blue] is what the OUTPUT channel is made of;
+    unchanged is red=[1, 0, 0], green=[0, 1, 0], blue=[0, 0, 1]. Keep each row adding up to 1 or
+    neutral greys get a colour cast (the result warns). Examples: swap red and blue (infrared-style
+    blue sky from a red one): red=[0, 0, 1], blue=[1, 0, 0]; teal-and-orange lean:
+    blue=[0, 0.3, 0.7]; stronger separation of colours: red=[1.2, -0.1, -0.1],
+    green=[-0.1, 1.2, -0.1], blue=[-0.1, -0.1, 1.2].
+    Numbers from -2 to 2. A row you do not give is kept. Without arguments the current mix is
+    returned and nothing changes. The module's white balance part is not touched. Negative numbers
+    can push strong colours below black: look at `get_preview` afterwards. Masks work on it (module
+    name "channelmixerrgb"), e.g. black-and-white everywhere but one drawn area.
+    """
+    given = {name: weights for name, weights in (("red", red), ("green", green), ("blue", blue), ("grey", grey))
+             if weights is not None}
+    if not given:
+        return _sidecar_edit(lambda sidecar, _geometry: mixer.read(sidecar), write=False)
+    rows: dict[str, list[float]] = {}
+    for name, weights in given.items():
+        try:
+            rows[name] = mixer.clean_weights(name, weights)
+        except ValueError as exc:
+            return {"ok": False, "error": "bad_weights", "message": str(exc)}
+    # the module has to be in the edit before its settings can be rewritten: switching it on puts it there
+    enabled = _guard(lambda: bridge.call("set_module_op", mixer.OPERATION, True))
+    if not enabled.get("ok"):
+        return enabled
+    return _sidecar_edit(lambda sidecar, _geometry: mixer.write(sidecar, rows))
 
 
 def _action_position(operation: str, instance: int) -> tuple[int, dict[str, Any] | None]:

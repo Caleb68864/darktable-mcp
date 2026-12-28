@@ -390,6 +390,10 @@ the next preview shows no change.
   data for them; when the photo does not name its lens, `lens_correction(find="...")` searches the
   lens database and `lens_correction(lens="<exact name>")` chooses one. `show_effect("lens")`
   confirms that it corrects something.
+- Black-and-white: `channel_mixer(grey=[from_red, from_green, from_blue])` with the weights chosen
+  like a coloured filter (more red and less blue for a dark sky, more green for light foliage);
+  `grey=[0, 0, 0]` returns to colour. Its `red` / `green` / `blue` rows mix or swap the colour
+  channels.
 - Beyond the everyday controls above, EVERY darktable module with sliders is drivable: `list_modules`
   (optionally `search="blur"`), then `describe_module("<module>")` for its settings and ranges, then
   `set_module_params("<module>", {"<setting>": value})`. Use this for bloom, soften, split-toning,

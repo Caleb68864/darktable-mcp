@@ -235,7 +235,7 @@ right controls.
 
 ## Tools reference
 
-The server exposes **76 tools**. All editing/organizing tools act on the photo currently open in
+The server exposes **77 tools**. All editing/organizing tools act on the photo currently open in
 the darkroom by default; those noted below accept `all_selected=true` to act on the entire
 lighttable selection instead.
 
@@ -259,6 +259,7 @@ lighttable selection instead.
 | `tone_curve` | `points=None`, `interpolation="smooth"` | Shape tones with a curve (darktable's tone curve): `points` are `[input, output]` pairs in lightness 0–100 of the finished picture, e.g. `[[25, 20], [75, 82]]` for an S-curve; black and white stay fixed unless a point at 0 or 100 is given. Each call replaces the curve; without `points` it returns the current one. Works on lightness after the tone mapper ("Lab, linked channels"). |
 | `rgb_curve` | `red=None`, `green=None`, `blue=None`, `interpolation="smooth"` | One curve per colour channel (darktable's rgb curve, independent channels): each is `[input, output]` pairs on a 0–100 scale with middle grey at 50, e.g. `red=[[75, 79]], blue=[[75, 71]]` for warmer highlights. Raising a channel adds its colour, lowering adds the opposite (red↔cyan, green↔magenta, blue↔yellow). A channel not given keeps its curve; without any channel it returns the current curves. The tool places the module after the tone mapper so the scale matches the picture as seen (the photo's module order then shows as "custom"). |
 | `lens_correction` | `find=""`, `lens=""`, `camera=""`, `focal_length=None`, `aperture=None`, `distance=None` | Which lens the lens correction corrects for. Without arguments: the module's state (method, corrections, camera, lens, shooting data, whether camera and lens are in the Lensfun database). `find="tamron 17-50"` searches the lens database, lenses fitting the camera's mount first. `lens="<exact name>"` chooses a lens by hand (for photos that do not name theirs); `focal_length` / `aperture` / `distance` correct the shooting data. The module's other settings go through `set_module_params("lens", ...)`. Set `DARKTABLE_LENSFUN_DIR` if the database is not found. |
+| `channel_mixer` | `red=None`, `green=None`, `blue=None`, `grey=None` | The channel mixer of color calibration. `grey=[from_red, from_green, from_blue]` makes the photo black-and-white with those channel weights (scaled to add up to 1), like a coloured filter on film: `[0.9, 0.3, -0.2]` darkens a blue sky; `[0, 0, 0]` returns to colour. `red` / `green` / `blue` say what each output channel is made of (unchanged: `[1, 0, 0]`, `[0, 1, 0]`, `[0, 0, 1]`). A row not given is kept; without arguments it returns the current mix. The white balance part of the module is not touched. |
 | `color_equalizer` | `hue`, `saturation=None`, `brightness=None`, `hue_shift=None` | Change one of eight hues (`red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `lavender`, `magenta`; `skin`, `sky`, `foliage`, `teal`, `purple` also work): saturation and brightness in percent (-100..100), hue_shift in degrees (-180..180). Raw and JPEG. |
 | `apply_recipe` | `recipe`, `reset=true` | Apply a named recipe (`night_lights`, `indoor_gym`) or a list of steps `{"control","value"}` / `{"module","enabled"}` / `{"white_balance"}`. Steps are spaced ~400 ms apart. |
 | `list_recipes` | — | Names of the built-in recipes. |
