@@ -2099,6 +2099,64 @@ def tone_curve(points: list[list[float]] | None = None, interpolation: str = "sm
     return reply
 
 
+@mcp.tool()
+def rgb_curve(red: list[list[float]] | None = None, green: list[list[float]] | None = None,
+              blue: list[list[float]] | None = None, interpolation: str = "smooth") -> dict[str, Any]:
+    """Shape the red, green and blue channels each with their own curve: darktable's rgb curve module
+    in "independent channels" mode. For colour work no slider does: tint only the shadows or only
+    the highlights, split toning, removing a cast that is only in the bright or only in the dark
+    tones, a cross-processed look.
+
+    red / green / blue: [[input, output], ...] on a 0-100 scale of how strong that channel is (0 none,
+    50 middle grey, 100 white). A point says "where this channel is `input`, make it `output`". The
+    curve runs smoothly through the points; [0, 0] and [100, 100] stay fixed unless you give a point
+    at input 0 or 100. Raising a channel adds that colour, lowering it adds the opposite colour:
+    red <-> cyan, green <-> magenta, blue <-> yellow. Up to 18 points per channel; 1-3 is usual.
+    Keep the moves small (3-10): a change of 5 is clearly visible. Examples:
+    - warm highlights, cool shadows: red=[[25, 23], [75, 78]], blue=[[25, 29], [75, 70]]
+    - green cast in the shadows only: green=[[20, 16], [50, 50]]
+    - warmer overall in the midtones: red=[[50, 53]], blue=[[50, 45]]
+    - faded blue-ish blacks: blue=[[0, 6], [40, 40]]
+    A point ON the diagonal ([50, 50]) pins those tones so a change elsewhere does not lean on them.
+    A channel you do not give keeps the curve it has; [[0, 0], [100, 100]] makes one straight again.
+    Without any channel the current curves are returned and nothing changes.
+    interpolation: "smooth" (default, never overshoots), "cubic" or "catmull-rom"; applies to the
+    channels given in this call.
+    The scale is the channel's brightness in the picture as you see it: the tool places the module
+    AFTER the tone mapper (filmic / sigmoid / agx) in the pipeline (reported once as `moved`; darktable
+    then shows the photo's module order as "custom"), so the same numbers act alike on a raw and on a
+    JPEG. Measured: a green or blue point lands on its output; a RED move shows about 1.5 times as
+    strong on screen as its numbers (the module works in a wider colour space than the screen), so
+    give red smaller moves. Check with `get_preview` or `measure_photo` and adjust. Moving all three
+    channels the same way changes brightness and contrast, not colour: use `tone_curve` for that.
+    Masks work on it like on any module (module name "rgbcurve"); `set_module("rgb curve", false)`
+    switches it off.
+    """
+    given = {name: points for name, points in (("red", red), ("green", green), ("blue", blue)) if points is not None}
+    if not given:
+        return _sidecar_edit(lambda sidecar, _geometry: curves.read_rgb_curve(sidecar), write=False)
+    cleaned: dict[str, list[tuple[float, float]]] = {}
+    for name, points in given.items():
+        try:
+            cleaned[name] = curves.clean_points(points)
+        except ValueError as exc:
+            return {"ok": False, "error": "bad_points", "message": f"{name}: {exc}"}
+    if not isinstance(interpolation, str) or interpolation not in curves.INTERPOLATIONS:
+        return {"ok": False, "error": "bad_interpolation",
+                "message": f"interpolation must be one of {sorted(curves.INTERPOLATIONS)}"}
+    # the module has to be in the edit before its settings can be rewritten: switching it on puts it there
+    enabled = _guard(lambda: bridge.call("set_module_op", curves.RGB_OPERATION, True))
+    if not enabled.get("ok"):
+        return enabled
+    reply = _sidecar_edit(lambda sidecar, _geometry: curves.write_rgb_curve(sidecar, cleaned, interpolation))
+    falling = [name for name, points in cleaned.items()
+               if any(y1 < y0 for (_x0, y0), (_x1, y1) in zip(points, points[1:]))]
+    if reply.get("ok") and falling:
+        reply["result"]["warning"] = (f"the {' and '.join(falling)} curve goes down between two points, which "
+                                      f"inverts those tones")
+    return reply
+
+
 def _action_position(operation: str, instance: int) -> tuple[int, dict[str, Any] | None]:
     """Where darktable's action system finds an instance of a module (0 = its preferred one). With
     extra instances even instance 0 is addressed by its place in the pipeline, which the sidecar knows."""
