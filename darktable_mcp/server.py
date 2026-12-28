@@ -30,6 +30,7 @@ from . import module_catalog
 from . import overlay
 from . import playbooks
 from . import watermark as watermarks
+from . import zones
 from .bridge import (
     Bridge,
     DarktableError,
@@ -2302,6 +2303,64 @@ def channel_mixer(red: list[float] | None = None, green: list[float] | None = No
     if not enabled.get("ok"):
         return enabled
     return _sidecar_edit(lambda sidecar, _geometry: mixer.write(sidecar, rows))
+
+
+@mcp.tool()
+def color_zones(select_by: str = "hue", saturation: list | None = None, lightness: list | None = None,
+                hue_shift: list | None = None, width: float | None = None,
+                strong: bool | None = None) -> dict[str, Any]:
+    """Change saturation, lightness or hue only in chosen zones of the picture, with darktable's
+    color zones module. The zones are picked by colour (`select_by="hue"`), by how light a place is
+    ("lightness") or by how colourful it is ("chroma"). The last two are what no other tool does:
+    mute the colour in the shadows, tame only the loudest colours, lift colour in pale areas.
+
+    saturation / lightness / hue_shift: each a list of [at, amount] points, up to 6.
+    - `at`: where in the selection the change is strongest. By hue: a place on the colour wheel in
+      degrees (0 red, 30 orange, 60 yellow, 120 green, 180 cyan, 240 blue, 300 magenta) or a name:
+      red, orange, skin, yellow, lime, green, foliage, teal, cyan, sky, blue, purple, magenta, pink.
+      By lightness: 0 (black) to 100 (white). By chroma: 0 (grey) to 100; pale colours are around
+      10-25, ordinary ones 30-50, vivid ones 60 and up (few photos have anything above 90).
+    - `amount`: saturation in percent of the colour there (-100 removes it, +100 doubles it);
+      lightness in EV (-2 to 2; 1 doubles the brightness); hue_shift in degrees (-180 to 180,
+      positive turns red towards yellow, yellow towards green, green towards blue).
+    The change fades out to nothing `width` away on each side of a point (default 30 degrees by hue,
+    15 by lightness or chroma), unless another point is nearer. Examples:
+    - deeper, darker sky: select_by="hue", saturation=[["sky", 30]], lightness=[["sky", -0.4]]
+    - only orange stays in colour: select_by="hue", saturation=[["orange", 0], [150, -100], [270, -100]], width=60
+    - colourless shadows: select_by="lightness", saturation=[[0, -80]], width=25
+    - tame only the loudest colours: select_by="chroma", saturation=[[90, -40]], width=40
+    - greener, less yellow foliage: select_by="hue", hue_shift=[["foliage", 15]]
+    A curve you do not give is kept, as long as `select_by` stays the same (otherwise it is made
+    flat, and the reply says so); [] makes a curve flat. Without any curve the current state is
+    returned and nothing changes.
+    When selecting by hue, lightness and hue changes are applied less to weak colours (greys have no
+    real hue): `strong=true` applies them in full, at the risk of blotches in near-grey areas.
+    The module works on the finished picture, after the tone mapper. `color_equalizer` is the
+    simpler tool for one colour range; use this one for selections by lightness or chroma, for
+    several colours at once, or for a chosen width. Masks work on it (module name "colorzones").
+    Look at `get_preview` afterwards; `set_module("colorzones", false)` switches it off.
+    """
+    if not isinstance(select_by, str) or select_by.strip().lower() not in zones.SELECT_BY:
+        return {"ok": False, "error": "bad_select_by", "message": f"select_by must be one of {sorted(zones.SELECT_BY)}"}
+    select_by = select_by.strip().lower()
+    given = {name: points for name, points in (("lightness", lightness), ("saturation", saturation),
+                                               ("hue_shift", hue_shift)) if points is not None}
+    if strong is not None and not isinstance(strong, bool):
+        return {"ok": False, "error": "bad_strong", "message": "strong must be true or false"}
+    if not given:
+        return _sidecar_edit(lambda sidecar, _geometry: zones.read(sidecar), write=False)
+    try:
+        span = zones.clean_width(select_by, width)
+        cleaned = {name: zones.clean_points(name, select_by, points) for name, points in given.items()}
+        for name, points in cleaned.items():
+            zones.build_nodes(name, select_by, points, span)
+    except ValueError as exc:
+        return {"ok": False, "error": "bad_points", "message": str(exc)}
+    # the module has to be in the edit before its settings can be rewritten: switching it on puts it there
+    enabled = _guard(lambda: bridge.call("set_module_op", zones.OPERATION, True))
+    if not enabled.get("ok"):
+        return enabled
+    return _sidecar_edit(lambda sidecar, _geometry: zones.write(sidecar, select_by, cleaned, span, strong))
 
 
 def _picture_fingerprint() -> list[int] | None:
