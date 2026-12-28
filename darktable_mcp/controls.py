@@ -382,6 +382,10 @@ the next preview shows no change.
 - `tone_curve([[input, output], ...])` shapes tones with a curve (lightness 0-100): an S-curve with
   a chosen pivot, opening only the deep shadows, taming only the top highlights, matte blacks. Use
   it when one slider cannot do it; take the inputs from `measure_photo` percentiles.
+- `rgb_curve(red=..., green=..., blue=...)` gives each colour channel its own curve (0-100, middle
+  grey at 50): tint only the shadows or only the highlights, split toning, a cast that sits in one
+  tonal range. Raising a channel adds its colour, lowering adds the opposite (red/cyan,
+  green/magenta, blue/yellow). Small moves (3-10). For an overall cast use the white balance tools.
 - Beyond the everyday controls above, EVERY darktable module with sliders is drivable: `list_modules`
   (optionally `search="blur"`), then `describe_module("<module>")` for its settings and ranges, then
   `set_module_params("<module>", {"<setting>": value})`. Use this for bloom, soften, split-toning,
