@@ -2248,9 +2248,11 @@ def lens_correction(find: str = "", lens: str = "", camera: str = "", focal_leng
 
 @mcp.tool()
 def channel_mixer(red: list[float] | None = None, green: list[float] | None = None,
-                  blue: list[float] | None = None, grey: list[float] | None = None) -> dict[str, Any]:
+                  blue: list[float] | None = None, grey: list[float] | None = None,
+                  colorfulness: list[float] | None = None,
+                  brightness: list[float] | None = None) -> dict[str, Any]:
     """Mix the colour channels, or turn the photo black-and-white with chosen channel weights: the
-    R, G, B and gray tabs of darktable's color calibration module.
+    R, G, B, colorfulness, brightness and gray tabs of darktable's color calibration module.
 
     grey: [from_red, from_green, from_blue] makes the photo BLACK-AND-WHITE; the numbers say how much
     each colour contributes to the brightness (they are scaled to add up to 1, so overall brightness
@@ -2268,12 +2270,24 @@ def channel_mixer(red: list[float] | None = None, green: list[float] | None = No
     blue sky from a red one): red=[0, 0, 1], blue=[1, 0, 0]; teal-and-orange lean:
     blue=[0, 0.3, 0.7]; stronger separation of colours: red=[1.2, -0.1, -0.1],
     green=[-0.1, 1.2, -0.1], blue=[-0.1, -0.1, 1.2].
+    colorfulness: [where_red, where_green, where_blue] makes colours stronger (positive) or weaker
+    (negative) depending on which channel is strong there: [0.2, 0.2, 0.2] is more colour everywhere,
+    [0, 0, 0.3] mostly in blues and purples, [-0.2, 0, 0] mutes reds, yellows and greens. Greys stay
+    grey. Strengthened colours come out a little darker. 0.1-0.3 is usual: 0.2 on all three raised
+    the colourfulness of muted test colours by a fifth to a half; 1 is extreme.
+    brightness: [where_red, where_green, where_blue] lightens (positive) or darkens (negative) by
+    how much of each channel a place has: [0, 0, -0.2] darkens blues most (a deeper sky),
+    [0.15, 0, 0] lightens skin and warm tones most. It is not a clean colour selection: greys and
+    whites contain all three channels and move as well (use a mask or `color_equalizer` to hit one
+    colour only). 0.05-0.2 is usual; 0.1 on all three is a clearly brighter photo, -1 turns it black.
+    [0, 0, 0] switches either off.
     Numbers from -2 to 2. A row you do not give is kept. Without arguments the current mix is
     returned and nothing changes. The module's white balance part is not touched. Negative numbers
     can push strong colours below black: look at `get_preview` afterwards. Masks work on it (module
     name "channelmixerrgb"), e.g. black-and-white everywhere but one drawn area.
     """
-    given = {name: weights for name, weights in (("red", red), ("green", green), ("blue", blue), ("grey", grey))
+    given = {name: weights for name, weights in (("red", red), ("green", green), ("blue", blue), ("grey", grey),
+                                                 ("colorfulness", colorfulness), ("brightness", brightness))
              if weights is not None}
     if not given:
         return _sidecar_edit(lambda sidecar, _geometry: mixer.read(sidecar), write=False)
