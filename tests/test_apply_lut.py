@@ -7,12 +7,17 @@ from __future__ import annotations
 import struct
 
 import pytest
+from PIL import Image
 
 from darktable_mcp import headless, luts, masks, server
 from tests.test_masks import _entry
 from tests.test_tone_curve import _fake
 
 FMT = "<512s3i12288s128s"
+
+
+CUBE = "TITLE \"t\"\n# note\nLUT_3D_SIZE 2\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n" + "0.0 0.5 1.0\n" * 8
+THREE_DL = "# note\n3DMESH\nMesh 2 12\n0 341 682 1023\n" + "0 2048 4095\n" * 64 + "\nLUT8\ngamma 1.0\n"
 
 
 def _params(file: bytes = b"", space: int = 0) -> bytes:
@@ -41,7 +46,11 @@ def _sidecar(with_module: bool = True, version: int = 3, params: bytes | None = 
 def folder(tmp_path, monkeypatch):
     root = tmp_path / "luts"
     (root / "film").mkdir(parents=True)
-    for name in ("identity.cube", "film/Warm Fade.CUBE", "film/old.3dl", "hald.png", "notes.txt", "packed.gmz"):
+    for name in ("identity.cube", "film/Warm Fade.CUBE"):
+        (root / name).write_text(CUBE, encoding="utf-8")
+    (root / "film/old.3dl").write_text(THREE_DL, encoding="utf-8")
+    Image.new("RGB", (8, 8)).save(root / "hald.png")
+    for name in ("notes.txt", "packed.gmz"):
         (root / name).write_text("x", encoding="utf-8")
     (tmp_path / "outside.cube").write_text("x", encoding="utf-8")
     monkeypatch.setenv("DARKTABLE_LUT_DIR", str(root))
@@ -165,3 +174,38 @@ def test_separate_renders_are_told_the_lut_folder(folder, tmp_path, monkeypatch)
     monkeypatch.setenv("DARKTABLE_CONFIG_DIR", str(tmp_path / "noconfig"))
     headless.render(photo, tmp_path / "out2.jpg")
     assert not any("lut3d" in part for part in seen["cmd"])
+
+
+@pytest.mark.parametrize("name, content, reason", [
+    ("a.cube", "x", "no LUT_3D_SIZE"),
+    ("a.cube", "LUT_1D_SIZE 4\n0 0 0\n", "1D LUT"),
+    ("a.cube", "LUT_3D_SIZE 2\n" + "0 0 0\n" * 7, "should have 8 rows"),
+    ("a.cube", "LUT_3D_SIZE 2\nDOMAIN_MAX 2 2 2\n" + "0 0 0\n" * 8, "DOMAIN_MAX"),
+    ("a.cube", "LUT_3D_SIZE 2\nDOMAIN_MIN -1 0 0\n" + "0 0 0\n" * 8, "DOMAIN_MIN"),
+    ("a.cube", "LUT_3D_SIZE 300\n", "limit of 256"),
+    ("a.3dl", "0 512 1023\n1 2 3\n", "no line of input steps"),
+    ("a.3dl", "0 20 40 60\n" + "1 2 3\n" * 64, "too low"),
+    ("a.3dl", "0 341 682 1023\n" + "1 2 3\n" * 65, "should have 64 rows"),
+    ("a.png", b"not an image", ""),
+])
+def test_files_darktable_would_reject_are_refused_with_the_reason(folder, name, content, reason):
+    if isinstance(content, bytes):
+        (folder / name).write_bytes(content)
+    else:
+        (folder / name).write_text(content, encoding="utf-8")
+    assert reason in luts.unreadable(folder / name)
+    with pytest.raises(masks.MaskError) as caught:
+        luts.resolve(folder, name)
+    assert caught.value.code == "unsupported_lut" and "darktable cannot read" in str(caught.value)
+
+
+def test_hald_images_must_be_square_with_a_cube_side(folder):
+    for size, fine in (((64, 64), True), ((512, 512), True), ((50, 30), False), ((64, 32), False), ((100, 100), False)):
+        Image.new("RGB", size).save(folder / "h.png")
+        assert (luts.unreadable(folder / "h.png") is None) == fine, size
+    assert "50x30" not in (luts.unreadable(folder / "h.png") or "") and "100x100" in luts.unreadable(folder / "h.png")
+
+
+def test_good_files_pass(folder):
+    for name in ("identity.cube", "film/old.3dl", "hald.png"):
+        assert luts.unreadable(folder / name) is None, name

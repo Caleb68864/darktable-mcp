@@ -2430,7 +2430,8 @@ def apply_lut(file: str = "", search: str = "", color_space: str = "sRGB",
             reply["result"]["warning"] = (
                 f"the picture did not change. darktable's own '3D lut root folder' is probably not {folder} "
                 f"(this tool took that from {source}); set it in darktable's preferences > processing and "
-                f"restart darktable. (A LUT that changes nothing would look the same.)")
+                f"restart darktable. (A LUT that changes nothing, or a file darktable could not read, would "
+                f"look the same.)")
     return reply
 
 
@@ -2494,7 +2495,9 @@ def add_watermark(text: str | None = None, position: str | None = None, size_per
       automatic inset. rotation: degrees, -180 to 180 (e.g. -30 for a diagonal proof mark).
     file: a marker file instead of plain text: one of darktable's own ("darktable.svg",
       "promo.svg", ...) or your own .svg/.png from the `watermarks` folder in darktable's
-      configuration folder (the error message names it).
+      configuration folder (the error message names it; no restart needed). A .png is drawn
+      as it is, so text, color and font do nothing with it; an .svg takes them only where it
+      holds darktable's placeholders. Exports and comparisons draw your own files too.
     A setting you do not give is kept. Without arguments the current watermark is returned and
     nothing changes. `set_module("watermark", false)` removes it. Look at `get_preview` afterwards:
     pick white text on dark corners, black on light ones (`measure_photo` tells).

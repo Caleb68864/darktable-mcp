@@ -87,7 +87,77 @@ def resolve(folder: Path, file: str) -> str:
         raise MaskError("unsupported_lut", f"'{relative}' is not a .cube, .3dl or .png (HaldCLUT) file")
     if len(relative.encode("utf-8")) >= _PATH_BYTES:
         raise MaskError("unsupported_lut", "the file's path inside the LUT folder is too long")
+    problem = unreadable(full)
+    if problem:
+        raise MaskError("unsupported_lut", f"darktable cannot read '{relative}': {problem}")
     return relative
+
+
+def _tokens(line: str) -> list[str]:
+    line = line.strip()
+    return [] if not line or line.startswith("#") else line.split()
+
+
+def _is_number(token: str) -> bool:
+    try:
+        float(token)
+    except ValueError:
+        return False
+    return True
+
+
+def unreadable(full: Path) -> str | None:
+    """Why darktable would reject this LUT file (it then shows the photo unchanged and only says so
+    on screen), or None when the file passes the checks darktable 5.6 makes (src/iop/lut3d.c)."""
+    suffix = full.suffix.lower()
+    try:
+        if suffix == ".png":
+            from PIL import Image
+            with Image.open(full) as image:
+                width, height = image.size
+            level = round(width ** (1 / 3))
+            if level ** 3 != width or height != width:
+                return (f"a HaldCLUT image is square with a side of 64, 125, 216, 512, 1728, ... pixels; "
+                        f"this one is {width}x{height}")
+            return None
+        with open(full, encoding="utf-8", errors="replace") as handle:
+            lines = [_tokens(line) for line in handle]
+    except Exception as exc:                       # unreadable or not an image at all
+        return str(exc) or type(exc).__name__
+    size, rows = 0, 0
+    if suffix == ".cube":
+        for tokens in lines:
+            if not tokens or tokens[0].startswith("T"):
+                continue
+            if tokens[0] == "LUT_1D_SIZE":
+                return "it is a 1D LUT; darktable only takes 3D LUTs"
+            if tokens[0] == "DOMAIN_MIN" and any(float(t) != 0 for t in tokens[1:] if _is_number(t)):
+                return "its DOMAIN_MIN is not 0"
+            if tokens[0] == "DOMAIN_MAX" and any(float(t) != 1 for t in tokens[1:] if _is_number(t)):
+                return "its DOMAIN_MAX is not 1"
+            if tokens[0] == "LUT_3D_SIZE" and len(tokens) > 1 and tokens[1].isdigit():
+                size = int(tokens[1])
+            elif len(tokens) == 3 and _is_number(tokens[0]):
+                rows += 1
+        if not size:
+            return "it has no LUT_3D_SIZE line"
+        if size > 256:
+            return f"its size {size} is over darktable's limit of 256"
+    else:                                          # .3dl: a line of input steps, then size^3 rows
+        for tokens in lines:
+            if not size:
+                if len(tokens) > 3 and tokens[0].lstrip("-").isdigit() and tokens[2].lstrip("-").isdigit() \
+                        and int(tokens[2]) > int(tokens[0]):
+                    if int(tokens[2]) < 128:
+                        return "the values of its first line (the input steps) are too low"
+                    size = len(tokens)
+            elif len(tokens) == 3:
+                rows += 1
+        if not size:
+            return "it has no line of input steps (such as '0 64 128 ... 1023') before the values"
+    if rows != size ** 3:
+        return f"it should have {size ** 3} rows of three values for its size of {size}, but has {rows}"
+    return None
 
 
 def _unpack(item: masks.HistoryItem) -> list[Any]:

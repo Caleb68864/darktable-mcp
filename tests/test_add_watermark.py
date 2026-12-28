@@ -8,7 +8,7 @@ import struct
 
 import pytest
 
-from darktable_mcp import masks, server, watermark
+from darktable_mcp import headless, masks, server, watermark
 from tests.test_masks import _entry
 from tests.test_tone_curve import _fake
 
@@ -116,3 +116,47 @@ def test_tool_stops_when_darktable_refuses_the_module(monkeypatch):
     monkeypatch.setattr(server.bridge, "call", lambda *a, **k: {"error": "no image open in the darkroom"})
     monkeypatch.setattr(server, "_sidecar_edit", lambda *a, **k: pytest.fail("edited"))
     assert server.add_watermark(text="x")["ok"] is False
+
+
+def test_settings_a_marker_file_does_not_use_are_named(_config):
+    folder = _config / "watermarks"
+    folder.mkdir()
+    (folder / "logo.png").write_bytes(b"x")
+    (folder / "plain.svg").write_text("<svg><rect/></svg>", encoding="utf-8")
+    (folder / "words.svg").write_text('<svg><text fill="$(WATERMARK_COLOR)">$(WATERMARK_TEXT)</text></svg>', encoding="utf-8")
+    assert watermark.unused("logo.png", {"text": "a", "color": (1, 1, 1), "opacity": 50}) == ["text", "color"]
+    assert watermark.unused("logo.png", {"opacity": 50}) == []
+    assert watermark.unused("plain.svg", {"text": "a", "font": "x"}) == ["text", "font"]
+    assert watermark.unused("words.svg", {"text": "a", "color": (1, 1, 1), "font": "x"}) == ["font"]
+    assert watermark.unused("darktable.svg", {"text": "a"}) == []              # not ours to look into
+    result = watermark.write(_sidecar(), watermark.clean(file="logo.png", color="#ff0000", size_percent=20))
+    assert result["file"] == "logo.png" and "does not use color" in result["note"] and ".png is drawn as it is" in result["note"]
+    assert "note" not in watermark.write(_sidecar(), watermark.clean(file="logo.png", size_percent=20))
+    assert "note" not in watermark.write(_sidecar(), watermark.clean(text="hello", color="#ff0000"))
+    assert "WATERMARK_COLOR" in watermark.write(_sidecar(), watermark.clean(file="plain.svg", color="#ff0000"))["note"]
+
+
+def test_separate_renders_get_the_users_own_marker_files(_config, tmp_path, monkeypatch):
+    seen = {}
+
+    class Done:
+        returncode, stdout, stderr = 0, "", ""
+
+    def run(cmd, **_kwargs):
+        folder = headless.Path(cmd[cmd.index("--configdir") + 1]) / "watermarks"
+        seen["files"] = sorted(p.name for p in folder.iterdir()) if folder.is_dir() else None
+        return Done()
+
+    photo = tmp_path / "p.jpg"
+    photo.write_bytes(b"x")
+    (tmp_path / "p.jpg.xmp").write_text("<x/>", encoding="utf-8")
+    monkeypatch.setattr(headless, "find_cli", lambda: "darktable-cli")
+    monkeypatch.setattr(headless.subprocess, "run", run)
+    headless.render(photo, tmp_path / "out.jpg")
+    assert seen["files"] is None                                   # no folder of own files: nothing to copy
+    (_config / "watermarks").mkdir()
+    (_config / "watermarks" / "logo.png").write_bytes(b"x")
+    headless.render(photo, tmp_path / "out2.jpg")
+    assert seen["files"] == ["logo.png"]
+    headless.render(photo, tmp_path / "out3.jpg", apply_xmp=False)
+    assert seen["files"] is None                                   # the unedited picture has no watermark
