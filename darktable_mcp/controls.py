@@ -379,6 +379,8 @@ the next preview shows no change.
   confirm a change did what was meant, e.g. before export: no clipped highlights. When the numbers
   are for a parametric mask, pass `as_seen_by="<the masked module>"`: a mask looks at its module's
   input, which on a raw differs from the finished picture.
+- `show_effect("<module>")` shows where that module changes the picture (yellow tint) and how much,
+  in numbers: the check for any mask, above all tone and colour masks, which have no outline.
 - To judge whether an edit helped, look at `compare_preview` (left: before, right: after) instead
   of remembering the old picture. `against="original"` shows the untouched photo; zoom both halves
   with `region=[x0, y0, x1, y1]` to check a detail.

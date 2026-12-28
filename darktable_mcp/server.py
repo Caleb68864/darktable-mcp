@@ -812,6 +812,73 @@ def measure_photo(points: list[list[float]] | None = None,
         return _error_payload(exc)
 
 
+@mcp.tool()
+def show_effect(module: str, instance: int = 0, max_size: int = 1024) -> list:
+    """See WHERE one module changes the photo and how much: the real footprint of its masks.
+
+    Renders the open photo twice with darktable-cli, once as it is and once with that module
+    switched off (the live edit is not touched), and compares the two. Unlike
+    `get_preview(show_masks=true)`, which only outlines drawn shapes, this shows the final result
+    of everything that limits the module: drawn shapes, tone and colour (parametric) masks, their
+    combination, feathering, blur, opacity. Use it after `add_mask` / `add_parametric_mask` /
+    `set_blend` to check that the module acts on the intended area and nowhere else.
+
+    Returns two things:
+    - numbers: `changed_pct` (share of the picture visibly changed), `strongly_changed_pct` (changed
+      by at least half of the largest change), `largest_change` and `average_change` (0-100, where
+      100 is black to white), `brightness_shift` of the changed part (positive = brighter), `area`
+      ([x0, y0, x1, y1] box around every changed pixel, in preview fractions), `where` (how the
+      change is spread over a 3x3 grid of the picture) and sometimes a plain `finding` such as
+      "the whole picture is changed".
+    - a picture: the photo in grey with the changed parts tinted yellow, the stronger the change
+      the more yellow (scaled so the largest change is full yellow).
+    A module with a mask but a setting that does nothing (exposure 0) shows no change: give it its
+    effect first. Pixels the module cannot visibly change (pure black under an exposure change)
+    stay grey even inside the mask. Reading it: yellow spilling outside the subject = tighten the mask (`edit_mask`,
+    a narrower range, `mask_contrast`); patchy yellow inside it = widen the range or add
+    `mask_feather`. `module` and `instance` as for `add_mask`. Takes about ten seconds.
+    """
+    import io
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    from . import effect
+
+    operation, error = _operation(module)
+    error = error or _bad_instance(instance)
+    if error:
+        raise ValueError(error["message"])
+    if _bad_int(max_size, "max_size", 64, 2048, clamp=True):
+        raise ValueError("max_size must be an integer")
+    max_size = max(64, min(max_size, 2048))
+    info = bridge.call("sidecar_info", timeout=90)
+    if not isinstance(info, dict) or info.get("error"):
+        raise RuntimeError(info.get("error") if isinstance(info, dict) else "unexpected reply from darktable")
+    try:
+        sidecar = _load_sidecar(info, str(info.get("filename", "the photo")))
+        current = sidecar.to_text()
+        masks.without_module(sidecar, operation, instance)
+    except masks.MaskError as exc:
+        raise ValueError(f"{exc}{(' ' + exc.hint) if exc.hint else ''}") from exc
+    folder = tempfile.mkdtemp(prefix="dtmcp_effect_")
+    try:
+        paths = []
+        for name, text in (("with.xmp", current), ("without.xmp", sidecar.to_text())):
+            paths.append(Path(folder) / name)
+            paths[-1].write_text(text, encoding="utf-8")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with_module, without = pool.map(
+                lambda path: _render_headless_image(info, max_size, path, what="the comparison"), paths)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    label = f"{operation}{f' {instance}' if instance else ''}: yellow = changed by this module"
+    picture, stats = effect.effect_map(with_module, without, label)
+    stats = {"module": operation, "instance": instance, "image": info.get("filename"), **stats}
+    out = io.BytesIO()
+    picture.save(out, format="JPEG", quality=90)
+    return [json.dumps(stats), Image(data=out.getvalue(), format="jpeg")]
+
+
 def _render_input_view(operation: str, instance: int):
     """The open photo as `operation` receives it, rendered headlessly from a changed copy of its
     sidecar, and a description of that view. The live edit and its sidecar are left alone."""
