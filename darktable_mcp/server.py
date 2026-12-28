@@ -2324,9 +2324,10 @@ def rgb_levels(black: float | None = None, grey: float | None = None, white: flo
     channel: "all" (one set of points for red, green and blue) or "red", "green", "blue" for that
     channel alone, e.g. channel="blue", white=0.9 strengthens blue in the highlights (less yellow).
     Using one channel makes the three independent; "all" links them again.
-    preserve_colors (with "all"): "luminance" (default; hues stay as they are), "none" (each
-    channel on its own: more saturated), "max RGB", "average RGB", "sum RGB", "norm RGB",
-    "basic power".
+    preserve_colors (with "all"): "luminance" (default; colours keep their strength), "none"
+    (each channel on its own: brightening then washes colours out, by about a quarter in a
+    test), or "max RGB", "average RGB", "sum RGB", "norm RGB", "basic power", which keep the
+    colours like "luminance" but brighten a little less.
     A point you do not give is kept. Without black, grey, white and preserve_colors the current
     points are returned and nothing changes. `set_module("rgblevels", false)` switches it off.
     Changing one channel shifts the other two a little on screen. Check the result with
