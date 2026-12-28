@@ -111,6 +111,11 @@ def render(
             "--core", "--configdir", temp_dir, "--library", ":memory:",
             "--conf", f"plugins/imageio/format/jpeg/quality={quality}",
         ])
+        # this render runs with a fresh configuration, which would not know where the LUT files are
+        from . import luts
+        lut_dir, _source = luts.lut_folder()
+        if lut_dir is not None:
+            cmd.extend(["--conf", f"{luts.CONF_KEY}={lut_dir}"])
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         output = "\n".join((proc.stdout or "", proc.stderr or "")).strip()
         if proc.returncode != 0:
