@@ -1865,6 +1865,20 @@ def input_view(sidecar: Sidecar, operation: str, instance: int = 0) -> dict[str,
     return {"switched_off": sorted({name for (name, _number), on in active.items() if on})}
 
 
+def without_module(sidecar: Sidecar, operation: str, instance: int = 0) -> None:
+    """Switch one module instance off in `sidecar` (for a render that shows the edit without it)."""
+    item = sidecar.latest(operation, instance)
+    if item is None:
+        raise MaskError("not_in_edit", f"{operation}{f' instance {instance}' if instance else ''} is not part of "
+                                       "this photo's edit, so it changes nothing",
+                        hint="get_edit lists the modules in use.")
+    if not item.enabled:
+        raise MaskError("module_off", f"{operation} is switched off, so it changes nothing")
+    for entry in sidecar.active_history():
+        if entry.operation == operation and entry.multi_priority == instance:
+            entry.element.set(_DT + "enabled", "0")
+
+
 def _exposure_settings(params: bytes, modversion: int, settings: dict[str, Any]) -> bytes:
     """Apply `exposure` (EV) and `black` (black level correction) to exposure's parameter blob.
 

@@ -53,7 +53,9 @@ build on it.
 5. Place the mask:
    `add_mask("exposure", [{"type": "ellipse", "x": 0.5, "y": 0.675, "radius_x": 0.1, "radius_y": 0.13, "feather": 0.05}])`.
    The control now acts only inside the shape (`invert=true`: only outside).
-6. Confirm placement: `get_preview(show_masks=true, grid=true)`. The outline is labelled with the
+6. See what the mask really covers: `show_effect("exposure")` tints every changed pixel yellow and
+   reports the changed share and its bounding box (it includes feathering, tone/colour masks and opacity).
+   Confirm placement: `get_preview(show_masks=true, grid=true)`. The outline is labelled with the
    module name and must sit on the target with its edges where you meant them. If it is off,
    adjust that one shape: `list_masks()` gives its `id`, then
    `edit_mask("exposure", 1700000001, move=[0.02, -0.01], scale=1.15)` shifts it 2% right and 1% up and
