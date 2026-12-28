@@ -364,6 +364,13 @@ change. The next hue on each side moves a good part of the way too (green -50 al
 third), hues further away barely at all, greys not at all: look at `get_preview`. For a colour limited
 by place, use a hue-based parametric mask instead.
 
+Colour by zone: `color_zones(select_by, saturation, lightness, hue_shift, width)` does the same kind
+of change with a chosen width and for several colours at once (`saturation=[["sky", 30]]`,
+`width=30` degrees leaves the neighbouring colours alone), and it can pick its zones by brightness or
+by colourfulness instead of by colour: `select_by="lightness", saturation=[[0, -80]], width=25` for
+colourless shadows, `select_by="chroma", saturation=[[90, -40]], width=40` to tame only the loudest
+colours. Saturation is a true percent of the colour there, lightness is in EV, hue_shift in degrees.
+
 darktable can ignore a slider change made right after `get_preview` (measured on a JPEG: within about a
 second; on a raw photo it is longer and was not timed). `tone_equalizer` and `color_equalizer` check
 and repeat; with `set_control` on these modules, wait a moment after `get_preview`, and set it again if

@@ -235,7 +235,7 @@ right controls.
 
 ## Tools reference
 
-The server exposes **80 tools**. All editing/organizing tools act on the photo currently open in
+The server exposes **81 tools**. All editing/organizing tools act on the photo currently open in
 the darkroom by default; those noted below accept `all_selected=true` to act on the entire
 lighttable selection instead.
 
@@ -264,6 +264,7 @@ lighttable selection instead.
 | `add_frame` | `size_percent=None`, `color=None`, `aspect=None`, `position=None`, `line_percent=None`, `line_color=None`, `line_offset=None` | Put a coloured border around the photo (darktable's framing module): a white mat, a black frame, a square canvas (`aspect="1:1"`). The border is added outside the picture, nothing is cropped. `color` is a name, `"#rrggbb"` or `[r, g, b]`; `position` places the photo in the frame; `line_percent` adds a thin decorative line. A setting not given is kept; without arguments it returns the current frame. Add it last: it changes the picture's size. |
 | `add_watermark` | `text=None`, `position=None`, `size_percent=None`, `color=None`, `opacity=None`, `font=None`, `shadow=None`, `offset=None`, `rotation=None`, `file=None` | Put a line of text (signature, copyright) or a logo on the picture with darktable's watermark module. `position` is a named place ("bottom right", "centre", ...), `size_percent` the mark's width in percent of the picture's width; `shadow` keeps text readable; `file` uses a marker file (darktable's own or one from the `watermarks` folder of darktable's configuration). A setting not given is kept; without arguments it returns the current watermark. |
 | `color_equalizer` | `hue`, `saturation=None`, `brightness=None`, `hue_shift=None` | Change one of eight hues (`red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `lavender`, `magenta`; `skin`, `sky`, `foliage`, `teal`, `purple` also work): saturation and brightness in percent (-100..100), hue_shift in degrees (-180..180). Raw and JPEG. |
+| `color_zones` | `select_by="hue"`, `saturation=None`, `lightness=None`, `hue_shift=None`, `width=None`, `strong=None` | darktable's color zones: change saturation (percent), lightness (EV) or hue (degrees) only in chosen zones, picked by colour, by lightness or by chroma. Each curve is a list of `[at, amount]` points (`at`: colour-wheel degrees or a name such as `"sky"`; 0-100 for lightness and chroma); the change fades out `width` away from each point. `select_by="lightness", saturation=[[0, -80]], width=25` takes the colour out of the shadows; `select_by="chroma", saturation=[[90, -40]], width=40` tames only the loudest colours. A curve not given is kept; without curves it returns the current state. |
 | `apply_recipe` | `recipe`, `reset=true` | Apply a named recipe (`night_lights`, `indoor_gym`) or a list of steps `{"control","value"}` / `{"module","enabled"}` / `{"white_balance"}`. Steps are spaced ~400 ms apart. |
 | `list_recipes` | — | Names of the built-in recipes. |
 
