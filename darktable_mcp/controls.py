@@ -399,6 +399,8 @@ the next preview shows no change.
   exposure and white balance first: a look is made for a normally exposed, neutral picture.
 - A border or mat as the very last step: `add_frame(size_percent=8)` (white), `color="black"`,
   `aspect="1:1"` for a square canvas. It changes the picture's size, so do masks and crops first.
+- A signature or copyright line: `add_watermark(text="© 2026 Name", position="bottom right",
+  size_percent=15, color="white", opacity=50)`; `shadow=true` when the background is mixed.
 - Beyond the everyday controls above, EVERY darktable module with sliders is drivable: `list_modules`
   (optionally `search="blur"`), then `describe_module("<module>")` for its settings and ranges, then
   `set_module_params("<module>", {"<setting>": value})`. Use this for bloom, soften, split-toning,
