@@ -147,8 +147,9 @@ other half changing. Read `local-edit-basics` first for the loop and the checks.
    - Ragged horizon (trees, mountains, buildings) or a sky of clearly different brightness: a
      luminance mask, optionally with a gradient.
 3. Set the effect: `set_control("exposure", -0.7)`. Range -0.3 to -1.2 EV. For a luminance mask take
-   the range from the picture rather than guessing: `measure_photo(regions=[[0.1, 0.05, 0.9, 0.3], [0.1, 0.7, 0.9, 0.95]])`
-   (sky, ground) returns each area's luminance p5 / p95; a range from just above the ground's p95 to 100
+   the range from the picture rather than guessing: `measure_photo(regions=[[0.1, 0.05, 0.9, 0.3], [0.1, 0.7, 0.9, 0.95]], as_seen_by="exposure")`
+   (sky, ground; `as_seen_by` reads the tones the way exposure's mask sees them, which on a raw
+   differ from the finished picture) returns each area's luminance p5 / p95; a range from just above the ground's p95 to 100
    selects the sky and leaves the ground.
 4. Gradient: `add_mask("exposure", [{"type": "gradient", "x": 0.5, "y": 0.4, "rotation": 90, "softness": 0.2}])`.
    `y` is the horizon, `rotation` 90 covers everything ABOVE the line (270 everything below). A

@@ -104,3 +104,129 @@ def test_tool_reports_a_failed_render(monkeypatch):
     monkeypatch.setattr(server, "_render_preview", boom)
     reply = server.measure_photo()
     assert reply["ok"] is False and "no image open" in reply["message"]
+
+
+# ---- as_seen_by: the picture as a module receives it --------------------------------------------
+
+def _raw_sidecar(extra: str = "", order_list: str | None = None) -> masks.Sidecar:
+    from tests.test_masks import _entry
+
+    names = ["temperature", "exposure", "channelmixerrgb", "crop", "colorbalancergb", "sigmoid", "colorout"]
+    entries = "".join(_entry(number, name, b"\x00" * 4, 1) for number, name in enumerate(names)) + extra
+    count = len(names) + extra.count("<rdf:li")
+    text = f'''<?xml version="1.0" encoding="UTF-8"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 4.4.0-Exiv2">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:darktable="http://darktable.sf.net/" darktable:xmp_version="5"
+    darktable:history_end="{count}" darktable:iop_order_version="4"
+    {f'darktable:iop_order_list="{order_list}"' if order_list else ""}>
+   <darktable:masks_history><rdf:Seq/></darktable:masks_history>
+   <darktable:history><rdf:Seq>{entries}</rdf:Seq></darktable:history>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>'''
+    return masks.Sidecar.parse(text)
+
+
+def _on(sidecar: masks.Sidecar) -> set[str]:
+    return {item.operation for item in sidecar.active_history() if item.enabled}
+
+
+def test_input_view_of_exposure_on_a_raw_keeps_framing_and_colour_calibration():
+    sidecar = _raw_sidecar()
+    view = masks.input_view(sidecar, "exposure")
+    assert view == {"switched_off": ["colorbalancergb", "exposure", "sigmoid"]}
+    # exposure runs before the input profile on a raw: colour calibration stays, as do crop and output
+    assert _on(sidecar) == {"temperature", "channelmixerrgb", "crop", "colorout"}
+    assert _on(masks.Sidecar.parse(sidecar.to_text())) == _on(sidecar)       # survives being written out
+
+
+def test_input_view_of_a_later_module_leaves_earlier_ones_alone():
+    sidecar = _raw_sidecar()
+    assert masks.input_view(sidecar, "colorbalancergb") == {"switched_off": ["colorbalancergb", "sigmoid"]}
+    assert _on(sidecar) == {"temperature", "exposure", "channelmixerrgb", "crop", "colorout"}
+    sidecar = _raw_sidecar()
+    assert masks.input_view(sidecar, "sigmoid") == {"switched_off": ["sigmoid"]}
+
+
+def test_input_view_works_for_a_module_that_is_not_in_the_edit_yet():
+    sidecar = _raw_sidecar()
+    assert masks.input_view(sidecar, "toneequal") == {"switched_off": ["colorbalancergb", "sigmoid"]}
+    assert "exposure" in _on(sidecar)                    # exposure runs before the tone equalizer
+
+
+@pytest.mark.parametrize("module, instance, code", [
+    ("temperature", 0, "raw_module"), ("demosaic", 0, "raw_module"),
+    ("exposure", 2, "unknown_instance"), ("nosuchmodule", 0, "unknown_module"),
+])
+def test_input_view_refusals(module, instance, code):
+    with pytest.raises(masks.MaskError) as caught:
+        masks.input_view(_raw_sidecar(), module, instance)
+    assert caught.value.code == code
+
+
+def test_input_view_of_a_second_instance_keeps_the_first():
+    sidecar = _raw_sidecar()
+    made = masks.add_instance(sidecar, "exposure")
+    assert made["instance"] == 1
+    masks.input_view(sidecar, "exposure", 1)
+    state = {(item.operation, item.multi_priority): item.enabled for item in sidecar.active_history()}
+    assert state[("exposure", 0)] is True and state[("exposure", 1)] is False and state[("sigmoid", 0)] is False
+
+
+def _fake_view(monkeypatch, tmp_path, sidecar: masks.Sidecar):
+    path = tmp_path / "photo.CR2.xmp"
+    path.write_text(sidecar.to_text(), encoding="utf-8")
+    original = path.read_text(encoding="utf-8")
+    info = {"sidecar": str(path), "path": str(tmp_path), "filename": "photo.CR2", "id": 7}
+    seen = {}
+
+    def call(name, *args, **kwargs):
+        assert name == "sidecar_info"
+        return info
+
+    def render(photo, size, xmp, what=""):
+        seen["on"] = _on(masks.Sidecar.parse(xmp.read_text(encoding="utf-8")))
+        seen["xmp"] = xmp
+        return _picture()
+
+    monkeypatch.setattr(server.bridge, "call", call)
+    monkeypatch.setattr(server, "_render_headless_image", render)
+    monkeypatch.setattr(server, "_render_preview", lambda size: pytest.fail("measured the finished picture"))
+    return seen, path, original
+
+
+def test_tool_measures_the_module_input(monkeypatch, tmp_path):
+    seen, path, original = _fake_view(monkeypatch, tmp_path, _raw_sidecar())
+    reply = server.measure_photo(points=[[0.375, 0.5]], as_seen_by="Exposure")
+    assert reply["ok"] is True, reply
+    result = reply["result"]
+    assert result["as_seen_by"] == {"module": "exposure", "instance": 0,
+                                    "switched_off": ["colorbalancergb", "exposure", "sigmoid"]}
+    assert "assessment" not in result and result["points"][0]["rgb"] == [60, 160, 60]
+    assert seen["on"] == {"temperature", "channelmixerrgb", "crop", "colorout"}
+    assert path.read_text(encoding="utf-8") == original          # the photo's own sidecar is not touched
+    assert not seen["xmp"].exists()                              # and the working copy is removed
+
+
+@pytest.mark.parametrize("kwargs, code", [
+    ({"as_seen_by": "temperature"}, "raw_module"), ({"as_seen_by": "exposure", "instance": 4}, "unknown_instance"),
+    ({"as_seen_by": "exposure", "instance": -1}, None), ({"as_seen_by": 5}, "bad_request"),
+    ({"as_seen_by": "not a module!"}, "unknown_module"),
+])
+def test_tool_refuses_a_bad_module_view(monkeypatch, tmp_path, kwargs, code):
+    _fake_view(monkeypatch, tmp_path, _raw_sidecar())
+    monkeypatch.setattr(server, "_render_headless_image", lambda *a, **k: pytest.fail("rendered"))
+    reply = server.measure_photo(**kwargs)
+    assert reply["ok"] is False and (code is None or reply["error"] == code), reply
+
+
+def test_tool_reports_a_failed_module_render(monkeypatch, tmp_path):
+    _fake_view(monkeypatch, tmp_path, _raw_sidecar())
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("darktable-cli was not found")
+    monkeypatch.setattr(server, "_render_headless_image", boom)
+    reply = server.measure_photo(as_seen_by="exposure")
+    assert reply["ok"] is False and "darktable-cli" in reply["message"]

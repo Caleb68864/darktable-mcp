@@ -376,7 +376,9 @@ the next preview shows no change.
 - `measure_photo` gives numbers for what a small preview hides: luminance percentiles, the share of
   clipped highlights and shadows, and the luminance / hue / chroma at chosen `points` or inside
   `regions` (in the units `add_parametric_mask` takes). Use it to decide how far to go and to
-  confirm a change did what was meant, e.g. before export: no clipped highlights.
+  confirm a change did what was meant, e.g. before export: no clipped highlights. When the numbers
+  are for a parametric mask, pass `as_seen_by="<the masked module>"`: a mask looks at its module's
+  input, which on a raw differs from the finished picture.
 - To judge whether an edit helped, look at `compare_preview` (left: before, right: after) instead
   of remembering the old picture. `against="original"` shows the untouched photo; zoom both halves
   with `region=[x0, y0, x1, y1]` to check a detail.
