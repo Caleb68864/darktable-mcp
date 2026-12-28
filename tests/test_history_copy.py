@@ -899,3 +899,37 @@ def test_copy_edit_still_copies_when_the_source_cannot_be_read(monkeypatch):
     monkeypatch.setattr(server.bridge, "call", call)
     assert server.copy_edit("a.jpg")["ok"] is True
     assert calls == ["edit_source", "copy_edit"]
+
+
+def test_create_style_warns_when_the_edit_has_masks_or_instances(monkeypatch):
+    from darktable_mcp import server
+
+    monkeypatch.setattr(server.bridge, "call", lambda *a, **k: {"created": "Look"})
+    monkeypatch.setattr(server, "_current_local_edit_modules", lambda: ["exposure:1", "retouch"])
+    reply = server.create_style_from_current("Look")
+    assert reply["ok"] is True and reply["not_carried"] == ["exposure:1", "retouch"]
+    assert "copy_modules" in reply["warning"]
+
+
+def test_create_style_is_quiet_for_a_plain_edit_and_when_the_check_fails(monkeypatch):
+    from darktable_mcp import server
+
+    calls = []
+
+    def call(name, *args, **kwargs):
+        calls.append(name)
+        if name == "sidecar_info":
+            raise RuntimeError("no sidecar")
+        return {"created": "Look"}
+
+    monkeypatch.setattr(server.bridge, "call", call)
+    reply = server.create_style_from_current("Look")
+    assert reply["ok"] is True and "warning" not in reply and calls == ["create_style_from_current", "sidecar_info"]
+
+
+def test_create_style_failure_skips_the_check(monkeypatch):
+    from darktable_mcp import server
+
+    monkeypatch.setattr(server.bridge, "call", lambda *a, **k: {"error": "no photo open"})
+    monkeypatch.setattr(server, "_current_local_edit_modules", lambda: pytest.fail("checked"))
+    assert server.create_style_from_current("Look")["ok"] is False

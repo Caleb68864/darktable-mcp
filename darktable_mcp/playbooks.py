@@ -460,8 +460,9 @@ Edit one photo well, then give the rest of a set the same look. Read `safe-exper
   `retouch` is then refused).
 - `copy_edit` copies EVERYTHING (crop included) through darktable's style mechanism, which cannot carry
   drawn masks or extra module instances. It refuses such a source with `has_local_edits` and lists the
-  modules; use `copy_modules` for those. A style from `create_style_from_current` has the same limit and
-  is NOT checked: measured on a masked `exposure`, the target got `exposure` twice and no mask, so the
+  modules; use `copy_modules` for those. A style from `create_style_from_current` has the same limit: saving
+  one from such an edit returns a `warning` and lists the modules under `not_carried`, but applying a style is
+  NOT checked: measured on a masked `exposure`, the target got `exposure` twice and no mask, so the
   change hit the whole picture twice. After applying a style check `get_edit`, `list_masks` and
   `get_preview`.
 - Exposure and white balance are per-photo facts: after copying, check each frame, and leave `temperature`

@@ -324,7 +324,11 @@ def list_styles() -> dict[str, Any]:
 @mcp.tool()
 @_text_args("name")
 def apply_style(name: str, all_selected: bool = False) -> dict[str, Any]:
-    """Apply a saved style to the current darkroom photo (or the whole lighttable selection)."""
+    """Apply a saved style to the current darkroom photo (or the whole lighttable selection).
+
+    Styles hold module settings without drawn masks or extra instances; a style saved from a masked
+    edit applies those modules to the whole picture (see `create_style_from_current`). Check the
+    result with `get_preview`."""
     name = _validated_name(name)
     if name is None:
         return {"ok": False, "error": "bad_name", "message": "name must contain 1 to 255 characters"}
@@ -656,14 +660,44 @@ def _copy_modules_to_selection(source_info: dict[str, Any], merge) -> dict[str, 
 @mcp.tool()
 @_text_args("name")
 def create_style_from_current(name: str, description: str = "") -> dict[str, Any]:
-    """Save the current photo's edit as a reusable named style."""
+    """Save the current photo's edit as a reusable named style.
+
+    A style carries module settings only. Drawn masks and extra module instances do not survive it:
+    applied to another photo, a masked module acts on the whole picture and an instance can arrive
+    doubled. When the current edit has any, the style is still saved and the reply lists them under
+    `not_carried` with a `warning`; use `copy_modules` to copy such an edit instead."""
     name = _validated_name(name)
     if name is None:
         return {"ok": False, "error": "bad_name", "message": "name must contain 1 to 255 characters"}
     error = _bad_text(description, "description")
     if error:
         return error
-    return _guard(lambda: bridge.call("create_style_from_current", name, description))
+    reply = _guard(lambda: bridge.call("create_style_from_current", name, description))
+    if reply.get("ok"):
+        local = _current_local_edit_modules()
+        if local:
+            reply["not_carried"] = local
+            reply["warning"] = ("this edit uses drawn masks or extra module instances (" + ", ".join(local)
+                                + "); a style cannot carry them, so applying it elsewhere changes the whole "
+                                  "picture with those modules. Use copy_modules to copy this edit with its masks.")
+    return reply
+
+
+def _current_local_edit_modules() -> list[str]:
+    """Selectors of the open photo's enabled modules with a drawn mask or an instance number above 0;
+    empty when the edit cannot be read (the check must never fail the caller)."""
+    try:
+        info = bridge.call("sidecar_info", timeout=90)
+        if not isinstance(info, dict) or "error" in info:
+            return []
+        path = Path(str(info.get("sidecar", "")))
+        if not path.is_file():
+            return []
+        described = history.describe_edit(masks.Sidecar.parse(path.read_text(encoding="utf-8")))
+        return [str(m.get("selector") or m.get("module")) for m in described.get("modules", [])
+                if m.get("enabled") and (m.get("drawn_mask") or m.get("instance"))]
+    except Exception:  # noqa: BLE001
+        return []
 
 
 @mcp.tool()
