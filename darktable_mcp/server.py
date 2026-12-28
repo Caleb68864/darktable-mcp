@@ -29,6 +29,7 @@ from . import mixer
 from . import module_catalog
 from . import overlay
 from . import playbooks
+from . import watermark as watermarks
 from .bridge import (
     Bridge,
     DarktableError,
@@ -2359,6 +2360,45 @@ def add_frame(size_percent: float | None = None, color: Any = None, aspect: Any 
     if not enabled.get("ok"):
         return enabled
     return _sidecar_edit(lambda sidecar, _geometry: borders.write(sidecar, settings))
+
+
+@mcp.tool()
+def add_watermark(text: str | None = None, position: str | None = None, size_percent: float | None = None,
+                  color: Any = None, opacity: float | None = None, font: str | None = None,
+                  shadow: bool | None = None, offset: list[float] | None = None,
+                  rotation: float | None = None, file: str | None = None) -> dict[str, Any]:
+    """Put a line of text (a signature, a copyright notice) or a logo on the picture: darktable's
+    watermark module. It is rendered into every export of this photo.
+
+    text: the line to show, e.g. "© 2026 Jane Doe".
+    position: "bottom right", "bottom left", "bottom", "top left", "top", "top right", "left",
+      "right" or "centre". At an edge the mark is set in a little from the border.
+    size_percent: width of the mark in percent of the picture's width (1-500; a discreet signature
+      is 10-20, a proof overlay across the picture 60-80).
+    color: "white", "black", "grey", "#rrggbb" or [r, g, b] with 0-255 (text marks only).
+    opacity: 0-100; 30-60 keeps a mark discreet.
+    font: a font installed on the computer, e.g. "DejaVu Sans", "DejaVu Serif Bold Italic".
+    shadow: true gives the text a soft shadow so it stays readable on mixed backgrounds.
+    offset: [x, y] fine position as fractions of the picture, positive = right / down; replaces the
+      automatic inset. rotation: degrees, -180 to 180 (e.g. -30 for a diagonal proof mark).
+    file: a marker file instead of plain text: one of darktable's own ("darktable.svg",
+      "promo.svg", ...) or your own .svg/.png from the `watermarks` folder in darktable's
+      configuration folder (the error message names it).
+    A setting you do not give is kept. Without arguments the current watermark is returned and
+    nothing changes. `set_module("watermark", false)` removes it. Look at `get_preview` afterwards:
+    pick white text on dark corners, black on light ones (`measure_photo` tells).
+    """
+    try:
+        settings = watermarks.clean(text, position, size_percent, color, opacity, font, shadow, offset, rotation, file)
+    except ValueError as exc:
+        return {"ok": False, "error": "bad_setting", "message": str(exc)}
+    if not settings:
+        return _sidecar_edit(lambda sidecar, _geometry: watermarks.read(sidecar), write=False)
+    # the module has to be in the edit before its settings can be rewritten: switching it on puts it there
+    enabled = _guard(lambda: bridge.call("set_module_op", watermarks.OPERATION, True))
+    if not enabled.get("ok"):
+        return enabled
+    return _sidecar_edit(lambda sidecar, _geometry: watermarks.write(sidecar, settings))
 
 
 def _action_position(operation: str, instance: int) -> tuple[int, dict[str, Any] | None]:
