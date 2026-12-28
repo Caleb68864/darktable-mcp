@@ -111,6 +111,64 @@ def _unpack(item: masks.HistoryItem) -> list[Any]:
     return list(_PARAMS.unpack(item.params))
 
 
+def photo_box(values: list[Any], width: float, height: float) -> tuple[float, float, float, float]:
+    """Where the photo (width x height pixels) sits inside the framed picture: left, top, right,
+    bottom as fractions of the framed picture. Follows modify_roi_out and distort_transform of
+    darktable 5.6.0's borders.c."""
+    in_w, in_h = max(1, round(width)), max(1, round(height))
+    size, aspect, orient, basis = abs(values[_SIZE]), values[_ASPECT], values[_ORIENT], values[_BASIS]
+    constant = aspect == ASPECT_CONSTANT
+    if basis == 0:                                  # auto
+        basis = 4 if constant else 1
+    if basis == 4:                                  # longer side
+        basis = 1 if in_w > in_h else 2
+    elif basis == 3:                                # shorter side
+        basis = 1 if in_w < in_h else 2
+    by_width = basis == 1
+    basis_in = in_w if by_width else in_h
+    if constant:
+        basis_out = round(basis_in / (1.0 - size))
+        other_out = (in_h if by_width else in_w) + basis_out - basis_in
+    else:
+        image_aspect = in_w / in_h
+        if aspect == ASPECT_IMAGE:
+            aspect = image_aspect
+        if orient == 0:
+            if (image_aspect < 1 < aspect) or (image_aspect > 1 > aspect):
+                aspect = 1 / aspect
+        elif orient == 2:
+            aspect = 1 / aspect if aspect < 1 else aspect
+        elif orient == 1:
+            aspect = 1 / aspect if aspect > 1 else aspect
+        border_width = basis_in * (1.0 / (1.0 - size) - 1.0)
+        if by_width and image_aspect < 1:
+            by_width = False
+        elif not by_width and image_aspect > 1:
+            by_width = True
+        if by_width and image_aspect < aspect:
+            by_width = False
+        elif not by_width and image_aspect > aspect:
+            by_width = True
+        if not by_width:
+            aspect = 1 / aspect
+        basis_out = round((in_w if by_width else in_h) + border_width)
+        other_out = round(basis_out / aspect)
+    out_w, out_h = (basis_out, other_out) if by_width else (other_out, basis_out)
+    limit = 3 * max(in_w, in_h)
+    out_w, out_h = min(max(out_w, 1), limit), min(max(out_h, 1), limit)
+    left, top = int((out_w - in_w) * values[_POS_H]), int((out_h - in_h) * values[_POS_V])
+    return left / out_w, top / out_h, (left + in_w) / out_w, (top + in_h) / out_h
+
+
+def frame_of(sidecar: masks.Sidecar, width: float, height: float) -> tuple[float, float, float, float] | None:
+    """`photo_box` for the frame this photo's edit has switched on; None without a frame. Raises
+    MaskError for a version that is not understood."""
+    item = sidecar.latest(OPERATION)
+    if item is None or not item.enabled:
+        return None
+    return photo_box(_unpack(item), width, height)
+
+
 def _rgb(values: list[Any], start: int) -> list[int]:
     return [round(255 * float(v)) for v in values[start:start + 3]]
 

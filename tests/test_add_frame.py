@@ -114,3 +114,71 @@ def test_tool_stops_when_darktable_refuses_the_module(monkeypatch):
     monkeypatch.setattr(server.bridge, "call", lambda *a, **k: {"error": "no image open in the darkroom"})
     monkeypatch.setattr(server, "_sidecar_edit", lambda *a, **k: pytest.fail("edited"))
     assert server.add_frame(size_percent=5)["ok"] is False
+
+
+# ---- the frame and positions on the photo ----------------------------------------------------
+
+def _values(**changes) -> list:
+    values = list(struct.unpack(FMT, _params()))
+    for index, value in changes.items():
+        values[getattr(borders, "_" + index.upper())] = value
+    return values
+
+
+def test_photo_box_follows_darktables_sizes():
+    # even border of 10% on a 1200x800 photo: 1333x933, the photo centred
+    assert borders.photo_box(_values(), 1200, 800) == (66 / 1333, 66 / 933, 1266 / 1333, 866 / 933)
+    # square canvas, 15%, photo pushed towards the bottom left
+    box = borders.photo_box(_values(aspect=1.0, size=0.15, pos_h=0.1, pos_v=0.9), 1200, 800)
+    assert box == (21 / 1412, 550 / 1412, 1221 / 1412, 1350 / 1412)
+    # a portrait photo gets the same even border
+    assert borders.photo_box(_values(), 800, 1200) == (66 / 933, 66 / 1333, 866 / 933, 1266 / 1333)
+    # a 3:2 canvas around a portrait photo is turned to portrait as well (orientation: auto): the
+    # border width (a ninth of 800) is added to the long side, giving 859x1289
+    left, top, right, bottom = borders.photo_box(_values(aspect=1.5, size=0.1), 800, 1200)
+    assert abs((right - left) - 800 / 859) < 1e-9 and abs((bottom - top) - 1200 / 1289) < 1e-9
+    # no border at all: the photo fills the picture
+    assert borders.photo_box(_values(size=0.0), 1200, 800) == (0.0, 0.0, 1.0, 1.0)
+
+
+def test_geometry_counts_the_frame():
+    plain = _sidecar(with_module=False).geometry(1200, 800, 1)
+    assert plain.frame == (0.0, 0.0, 1.0, 1.0)
+    framed = _sidecar().geometry(1200, 800, 1)
+    assert framed.frame == (66 / 1333, 66 / 933, 1266 / 1333, 866 / 933)
+    # the middle of what is shown is the middle of the photo; the frame's corner lies outside it
+    assert framed.to_mask(0.5, 0.5) == pytest.approx((0.5, 0.5), abs=1e-3)
+    x, y = framed.to_mask(0.0, 0.0)
+    assert x == pytest.approx(-66 / 1200) and y == pytest.approx(-66 / 800)
+    # the photo's own corner, as shown
+    assert framed.to_display(0.0, 0.0) == pytest.approx((66 / 1333, 66 / 933))
+    for point in ((0.3, 0.6), (0.05, 0.95), (0.9, 0.1)):
+        assert framed.to_display(*framed.to_mask(*point)) == pytest.approx(point)
+    # lengths are fractions of the width shown, frame included
+    assert framed.length_to_mask(0.1) == pytest.approx(0.1 * 1333 / 800)
+    assert framed.length_to_display(framed.length_to_mask(0.07)) == pytest.approx(0.07)
+    assert plain.length_to_mask(0.1) == pytest.approx(0.1 * 1200 / 800)
+
+
+def test_frame_on_a_turned_and_cropped_photo():
+    sidecar = _sidecar()
+    geometry = sidecar.geometry(1200, 800, 6)                      # shown upright: 800 wide, 1200 high
+    assert geometry.frame == (66 / 933, 66 / 1333, 866 / 933, 1266 / 1333)
+    for point in ((0.3, 0.6), (0.8, 0.2)):
+        assert geometry.to_display(*geometry.to_mask(*point)) == pytest.approx(point)
+
+
+def test_a_switched_off_or_unknown_frame():
+    from tests.test_masks import _xmp
+    off = masks.Sidecar.parse(_xmp([_entry(0, "borders", _params(), 4, enabled=0)]))
+    assert off.geometry(1200, 800, 1).frame == (0.0, 0.0, 1.0, 1.0)
+    unknown = _sidecar(version=3).geometry(1200, 800, 1)
+    assert unknown.frame == (0.0, 0.0, 1.0, 1.0) and any("frame" in w for w in unknown.warnings)
+
+
+def test_crop_says_its_numbers_leave_the_frame_out(monkeypatch):
+    framed, plain = _sidecar(), _sidecar(with_module=False)
+    monkeypatch.setattr(server, "_sidecar_edit", lambda work, **_k: {"ok": True, "result": work(framed, framed.geometry(1200, 800, 1))})
+    assert "without the frame" in server.crop(0.1, 0.1, 0.9, 0.9)["result"]["note"]
+    monkeypatch.setattr(server, "_sidecar_edit", lambda work, **_k: {"ok": True, "result": work(plain, plain.geometry(1200, 800, 1))})
+    assert "note" not in server.crop(0.1, 0.1, 0.9, 0.9)["result"]

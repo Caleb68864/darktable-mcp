@@ -21,7 +21,7 @@ import math
 import struct
 import xml.etree.ElementTree as ET
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -126,6 +126,10 @@ class Geometry:
     # counter-clockwise on screen) and the box that module keeps of the rotated frame, as fractions.
     # It runs first (before orientation and crop), on the sensor image without its raw border.
     rotation: tuple[float, float, float, float, float] | None = None
+    # The framing module's border, which runs last: the box the photo fills inside the framed
+    # picture (left, top, right, bottom as fractions of the framed picture). Positions are given
+    # and reported as fractions of what the preview shows, which is the framed picture.
+    frame: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
 
     @property
     def _inner(self) -> tuple[float, float]:
@@ -177,6 +181,8 @@ class Geometry:
         return inner_w * (right - left), inner_h * (bottom - top)
 
     def to_mask(self, x: float, y: float) -> tuple[float, float]:
+        left, top, right, bottom = self.frame
+        x, y = (x - left) / (right - left), (y - top) / (bottom - top)
         left, top, right, bottom = self.crop
         x = left + x * (right - left)
         y = top + y * (bottom - top)
@@ -205,14 +211,21 @@ class Geometry:
         if self.orientation & _SWAP_XY:
             x, y = y, x
         left, top, right, bottom = self.crop
-        return (x - left) / (right - left), (y - top) / (bottom - top)
+        x, y = (x - left) / (right - left), (y - top) / (bottom - top)
+        left, top, right, bottom = self.frame
+        return left + x * (right - left), top + y * (bottom - top)
+
+    @property
+    def _view_width(self) -> float:
+        """Pixel width of what the preview shows: the photo plus its frame."""
+        return self.display_size[0] / (self.frame[2] - self.frame[0])
 
     def length_to_mask(self, fraction_of_width: float) -> float:
         """A length given as a fraction of the displayed width, in mask units (short input side)."""
-        return fraction_of_width * self.display_size[0] / self._short_side
+        return fraction_of_width * self._view_width / self._short_side
 
     def length_to_display(self, mask_length: float) -> float:
-        return mask_length * self._short_side / self.display_size[0]
+        return mask_length * self._short_side / self._view_width
 
     def angle_to_mask(self, degrees: float) -> float:
         """Turn an on-screen angle (clockwise from the x axis, y down) into input-image space."""
@@ -785,7 +798,16 @@ class Sidecar:
                     continue
                 warnings.append(f"{_UNMODELLED_GEOMETRY[operation]} is active; mask positions are approximate "
                                 "— check with get_preview")
-        return Geometry(width, height, orientation, crop, border, tuple(warnings), rotation)
+        geometry = Geometry(width, height, orientation, crop, border, tuple(warnings), rotation)
+        from . import borders                      # (imports this module)
+        try:
+            frame = borders.frame_of(self, *geometry.display_size)
+        except MaskError:
+            frame = None
+            warnings.append("a frame of a version this server does not know is active; mask positions are "
+                            "approximate — check with get_preview")
+            geometry = replace(geometry, warnings=tuple(warnings))
+        return geometry if frame is None else replace(geometry, frame=frame)
 
     def _plain_rotation(self, entry: HistoryItem, inner: tuple[float, float]
                         ) -> tuple[tuple[float, float, float, float, float] | None, str | None]:
