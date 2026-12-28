@@ -21,6 +21,7 @@ from . import controls
 from . import curves
 from . import framing
 from . import history
+from . import lens as lens_data
 from . import masks
 from . import module_catalog
 from . import overlay
@@ -2032,7 +2033,8 @@ def set_module_params(module: str, params: dict, instance: int = 0) -> dict[str,
                     applied[key] = value
             elif control["kind"] == "dropdown":
                 index = reply.get("index")
-                if index != control["options"].index(value):
+                # `list_varies`: darktable builds this list per photo, so the place in it proves nothing
+                if index != control["options"].index(value) and not control.get("list_varies"):
                     failed[key] = f"darktable does not offer '{value}' here (the list depends on the photo or mode)"
                 else:
                     applied[key] = value
@@ -2155,6 +2157,51 @@ def rgb_curve(red: list[list[float]] | None = None, green: list[list[float]] | N
         reply["result"]["warning"] = (f"the {' and '.join(falling)} curve goes down between two points, which "
                                       f"inverts those tones")
     return reply
+
+
+@mcp.tool()
+def lens_correction(find: str = "", lens: str = "", camera: str = "", focal_length: float | None = None,
+                    aperture: float | None = None, distance: float | None = None) -> dict[str, Any]:
+    """See and choose WHICH LENS darktable's lens correction corrects for. darktable reads camera and
+    lens from the photo and looks the pair up in its lens database (Lensfun); when the photo does not
+    name its lens (adapted or manual lenses, some cameras) or names it differently, nothing is
+    corrected until the lens is chosen by hand, which this tool does.
+
+    - No arguments: report the module's state: method, corrections, the camera and lens it uses,
+      focal length, aperture, distance, and whether that camera and lens are in the database.
+    - find="tamron 17-50": search the lens database (every word must occur in maker or name); lenses
+      that fit the camera's mount come first (`fits_camera`). Changes nothing.
+    - lens="<exact name from find>": use this lens. Switches lens correction on with the "Lensfun
+      database" method. camera="<exact name>" replaces the camera too (rarely needed).
+    - focal_length (mm), aperture (f-number), distance (metres to the subject): correct the shooting
+      data the profile is read at, for lenses that do not report it (a manual 50 mm at f/2.8:
+      focal_length=50, aperture=2.8).
+    Everything else of the module goes through `set_module_params("lens", {...})`: which
+    `corrections` to apply (all / only distortion / ...), `correction_method`, `scale`, the manual
+    vignette (`vignette_strength`, `vignette_radius`, `vignette_steepness`), TCA overrides; see
+    `describe_module("lens")`. `set_module("lens", true/false)` switches it on and off, and
+    `show_effect("lens")` shows whether and where it changes the picture.
+    """
+    data = lens_data.database()
+    if isinstance(find, str) and find.strip():
+        if data is None:
+            return {"ok": False, "error": "no_lens_database", "message": "the Lensfun database was not found",
+                    "hint": "Set DARKTABLE_LENSFUN_DIR to the folder with Lensfun's XML files "
+                            "(in darktable's install folder: share/lensfun/version_1)."}
+        current = _sidecar_edit(lambda sidecar, _geometry: lens_data.read(sidecar, data), write=False)
+        known = current.get("result", {}).get("camera", "") if current.get("ok") else ""
+        return {"ok": True, "result": lens_data.find_lenses(data, find, camera.strip() or known)}
+    changing = bool(lens or camera) or any(v is not None for v in (focal_length, aperture, distance))
+    if not changing:
+        return _sidecar_edit(lambda sidecar, _geometry: lens_data.read(sidecar, data), write=False)
+    if not isinstance(lens, str) or not isinstance(camera, str):
+        return {"ok": False, "error": "bad_name", "message": "lens and camera must be names"}
+    # the module has to be in the edit before its settings can be rewritten: switching it on puts it there
+    enabled = _guard(lambda: bridge.call("set_module_op", lens_data.OPERATION, True))
+    if not enabled.get("ok"):
+        return enabled
+    return _sidecar_edit(lambda sidecar, _geometry: lens_data.write(
+        sidecar, data, lens=lens, camera=camera, focal_length=focal_length, aperture=aperture, distance=distance))
 
 
 def _action_position(operation: str, instance: int) -> tuple[int, dict[str, Any] | None]:

@@ -87,7 +87,8 @@ def test_describe_module():
                                      "min": -1, "max": 1, "default": -0.5}
     assert by_name["dithering"]["options"] == ["off", "8-bit output", "16-bit output"]
     assert by_name["automatic_ratio"]["kind"] == "toggle"
-    assert "note" in server.describe_module("lens")["result"]
+    lens = {control["name"]: control for control in server.describe_module("lens")["result"]["controls"]}
+    assert lens["corrections"]["options"][1] == "all" and lens["vignette_strength"]["max"] == 1
     reply = server.describe_module("sharp")
     assert reply["error"] == "unknown_module" and "sharpen" in reply["message"]
 
