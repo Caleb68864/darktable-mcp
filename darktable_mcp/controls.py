@@ -379,6 +379,9 @@ the next preview shows no change.
   confirm a change did what was meant, e.g. before export: no clipped highlights. When the numbers
   are for a parametric mask, pass `as_seen_by="<the masked module>"`: a mask looks at its module's
   input, which on a raw differs from the finished picture.
+- `tone_curve([[input, output], ...])` shapes tones with a curve (lightness 0-100): an S-curve with
+  a chosen pivot, opening only the deep shadows, taming only the top highlights, matte blacks. Use
+  it when one slider cannot do it; take the inputs from `measure_photo` percentiles.
 - Beyond the everyday controls above, EVERY darktable module with sliders is drivable: `list_modules`
   (optionally `search="blur"`), then `describe_module("<module>")` for its settings and ranges, then
   `set_module_params("<module>", {"<setting>": value})`. Use this for bloom, soften, split-toning,

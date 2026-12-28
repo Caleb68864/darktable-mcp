@@ -18,6 +18,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from . import compare
 from . import config as config_module
 from . import controls
+from . import curves
 from . import framing
 from . import history
 from . import masks
@@ -2052,6 +2053,50 @@ def set_module_params(module: str, params: dict, instance: int = 0) -> dict[str,
         return {"ok": False, "error": "darktable_error", "message": "; ".join(f"{k}: {v}" for k, v in failed.items()),
                 "failed": failed}
     return {"ok": True, "result": result}
+
+
+@mcp.tool()
+def tone_curve(points: list[list[float]] | None = None, interpolation: str = "smooth") -> dict[str, Any]:
+    """Shape the photo's tones with a curve: darktable's tone curve module, for adjustments a single
+    slider cannot make (lift only the deep shadows, flatten only the brightest tones, an S-curve with
+    a chosen pivot, a matte "faded" black).
+
+    points: [[input, output], ...] in lightness 0-100 as the finished picture shows it (0 black, 50
+    mid grey, 100 white; close to the `luminance` numbers of `measure_photo`). A point says "tones
+    that are `input` now become `output`": output above input brightens those tones, below darkens.
+    The curve runs smoothly through the points; black [0, 0] and white [100, 100] are kept fixed
+    unless you give a point at input 0 or 100. Up to 18 points; 1-4 is usual. Examples:
+    - more contrast (S-curve): [[25, 20], [75, 82]]         - less contrast: [[25, 30], [75, 70]]
+    - brighter midtones, ends kept: [[50, 60]]              - open the shadows only: [[15, 22], [50, 50]]
+    - tame highlights only: [[50, 50], [85, 78]]            - faded/matte blacks: [[0, 8], [30, 30], [60, 60]]
+    A point ON the diagonal ([50, 50]) pins those tones: without one, a change at one end leans on
+    the rest of the curve a little (a lifted black darkened the midtones by 1.6 in a test).
+    Each call REPLACES the whole curve (give all the points you want). Keep outputs rising with the
+    inputs: a curve that goes down inverts tones. `points=[[0, 0], [100, 100]]` is a straight line (no
+    change). Without `points` the current curve is returned and nothing changes.
+    interpolation: "smooth" (default, never overshoots), "cubic" or "catmull-rom" (rounder, can
+    overshoot between far-apart points).
+    The curve works on lightness after the tone mapper, colours keep their saturation in step
+    ("Lab, linked channels"). It supports masks like any module (module name "tonecurve"). Look at
+    `get_preview` afterwards; `set_module("tone curve", false)` switches it off.
+    """
+    if points is None:
+        return _sidecar_edit(lambda sidecar, _geometry: curves.read_curve(sidecar), write=False)
+    try:
+        cleaned = curves.clean_points(points)
+    except ValueError as exc:
+        return {"ok": False, "error": "bad_points", "message": str(exc)}
+    if not isinstance(interpolation, str) or interpolation not in curves.INTERPOLATIONS:
+        return {"ok": False, "error": "bad_interpolation",
+                "message": f"interpolation must be one of {sorted(curves.INTERPOLATIONS)}"}
+    # the module has to be in the edit before its settings can be rewritten: switching it on puts it there
+    enabled = _guard(lambda: bridge.call("set_module_op", curves.OPERATION, True))
+    if not enabled.get("ok"):
+        return enabled
+    reply = _sidecar_edit(lambda sidecar, _geometry: curves.write_curve(sidecar, cleaned, interpolation))
+    if reply.get("ok") and any(y1 < y0 for (_x0, y0), (_x1, y1) in zip(cleaned, cleaned[1:])):
+        reply["result"]["warning"] = "the curve goes down between two points, which inverts those tones"
+    return reply
 
 
 def _action_position(operation: str, instance: int) -> tuple[int, dict[str, Any] | None]:
