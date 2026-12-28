@@ -62,6 +62,8 @@ build on it.
    re-issue with `replace=true`:
    `add_mask("exposure", [{"type": "circle", "x": 0.5, "y": 0.675, "radius": 0.12}], replace=true)`.
    Without `replace=true` the new shape is ADDED to the old one.
+   Numbers instead of eyeballing: `measure_photo(regions=[[0.4, 0.55, 0.6, 0.8]])` gives that area's
+   brightness before and after, and `clipped_highlights_pct` tells whether a brightening went too far.
    Thin or winding targets (a hairline, a river, a road, the rim of a face): a brush stroke,
    `add_mask("exposure", [{"type": "brush", "points": [[0.2, 0.5], [0.4, 0.45], [0.6, 0.5]], "width": 0.05, "hardness": 0.4}])`.
 7. Judge the effect: `get_preview()` then `compare_preview()` (before left, after right;
@@ -144,7 +146,11 @@ other half changing. Read `local-edit-basics` first for the loop and the checks.
    - Straight, clean horizon: a gradient.
    - Ragged horizon (trees, mountains, buildings) or a sky of clearly different brightness: a
      luminance mask, optionally with a gradient.
-3. Set the effect: `set_control("exposure", -0.7)`. Range -0.3 to -1.2 EV.
+3. Set the effect: `set_control("exposure", -0.7)`. Range -0.3 to -1.2 EV. For a luminance mask take
+   the range from the picture rather than guessing: `measure_photo(regions=[[0.1, 0.05, 0.9, 0.3], [0.1, 0.7, 0.9, 0.95]], as_seen_by="exposure")`
+   (sky, ground; `as_seen_by` reads the tones the way exposure's mask sees them, which on a raw
+   differ from the finished picture) returns each area's luminance p5 / p95; a range from just above the ground's p95 to 100
+   selects the sky and leaves the ground.
 4. Gradient: `add_mask("exposure", [{"type": "gradient", "x": 0.5, "y": 0.4, "rotation": 90, "softness": 0.2}])`.
    `y` is the horizon, `rotation` 90 covers everything ABOVE the line (270 everything below). A
    gradient is a fade, not a cut: the default `softness` 0.5 still dims the lower part of the
