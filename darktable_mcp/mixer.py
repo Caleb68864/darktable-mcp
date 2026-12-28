@@ -1,5 +1,5 @@
-"""The channel mixer of the color calibration module (`channelmixerrgb`): its R, G, B and gray
-tabs, read and written in a sidecar. (Their sliders only answer in darktable's interface while
+"""The channel mixer of the color calibration module (`channelmixerrgb`): its R, G, B, colorfulness,
+brightness and gray tabs, read and written in a sidecar. (Their sliders only answer in darktable's interface while
 their tab is showing, so they are not driven through it.)
 
 Layout of dt_iop_channelmixer_rgb_params_t, version 3 (darktable 5.6.0, src/iop/channelmixerrgb.c),
@@ -20,8 +20,9 @@ OPERATION = "channelmixerrgb"
 MODVERSION = 3
 _PARAMS = struct.Struct("<24f6i4i4f2i")
 ROWS = {"red": 0, "green": 4, "blue": 8}
+TUNING = {"colorfulness": 12, "brightness": 16}     # darktable's names: saturation, lightness
 _GREY = 20
-_NORMALIZE = {"red": 24, "green": 25, "blue": 26, "grey": 29}
+_NORMALIZE = {"red": 24, "green": 25, "blue": 26, "colorfulness": 27, "brightness": 28, "grey": 29}
 IDENTITY = {"red": [1.0, 0.0, 0.0], "green": [0.0, 1.0, 0.0], "blue": [0.0, 0.0, 1.0]}
 LIMIT = 2.0
 
@@ -62,6 +63,11 @@ def _describe(values: list[Any], enabled: bool) -> dict[str, Any]:
     raw_grey = [float(v) for v in values[_GREY:_GREY + 3]]
     result["black_and_white"] = any(raw_grey)
     result["grey"] = _row(values, _GREY, bool(values[_NORMALIZE["grey"]])) if any(raw_grey) else None
+    for name, start in TUNING.items():
+        row = [float(v) for v in values[start:start + 3]]
+        if values[_NORMALIZE[name]]:                      # darktable takes the average off each number
+            row = [v - sum(row) / 3 for v in row]
+        result[name] = [round(v, 4) for v in row]
     result["colours_mixed"] = any(abs(result[name][k] - IDENTITY[name][k]) > 1e-4 for name in ROWS for k in range(3))
     return result
 
@@ -69,20 +75,21 @@ def _describe(values: list[Any], enabled: bool) -> dict[str, Any]:
 def read(sidecar: masks.Sidecar) -> dict[str, Any]:
     item = sidecar.latest(OPERATION)
     if item is None:
-        return {"module": OPERATION, "enabled": False, **IDENTITY, "black_and_white": False, "grey": None,
+        return {"module": OPERATION, "enabled": False, **IDENTITY, "colorfulness": [0.0, 0.0, 0.0], "brightness": [0.0, 0.0, 0.0],
+                "black_and_white": False, "grey": None,
                 "colours_mixed": False, "note": "color calibration has not been used on this photo"}
     return _describe(_unpack(item), item.enabled)
 
 
 def write(sidecar: masks.Sidecar, rows: dict[str, list[float]]) -> dict[str, Any]:
-    """Replace the rows given ("red", "green", "blue", "grey"); the others and the module's white
-    balance part are kept. grey [0, 0, 0] turns black-and-white off."""
+    """Replace the rows given ("red", "green", "blue", "colorfulness", "brightness", "grey"); the
+    others and the module's white balance part are kept. grey [0, 0, 0] turns black-and-white off."""
     item = sidecar.latest(OPERATION)
     if item is None:
         raise MaskError("not_in_edit", "color calibration is not part of this photo's edit yet")
     values = _unpack(item)
     for name, weights in rows.items():
-        start = _GREY if name == "grey" else ROWS[name]
+        start = _GREY if name == "grey" else TUNING[name] if name in TUNING else ROWS[name]
         values[start:start + 3] = weights
         values[_NORMALIZE[name]] = 1 if name == "grey" else 0     # grey is scaled to add up to 1; rows are taken as given
     attributes = masks._entry_attributes(item)

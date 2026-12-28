@@ -393,7 +393,8 @@ the next preview shows no change.
 - Black-and-white: `channel_mixer(grey=[from_red, from_green, from_blue])` with the weights chosen
   like a coloured filter (more red and less blue for a dark sky, more green for light foliage);
   `grey=[0, 0, 0]` returns to colour. Its `red` / `green` / `blue` rows mix or swap the colour
-  channels.
+  channels; `colorfulness=[0.2, 0.2, 0.2]` strengthens colours without touching greys and
+  `brightness=[0, 0, -0.2]` darkens the blue-heavy parts most (0.05-0.3 is plenty for both).
 - A film or cinema look from a LUT file: `apply_lut()` lists the files in darktable's LUT folder,
   `apply_lut(file="...")` applies one; soften it with `set_blend("lut3d", opacity=...)`. Do the
   exposure and white balance first: a look is made for a normally exposed, neutral picture.

@@ -86,6 +86,33 @@ def test_writing_keeps_the_other_rows_and_the_white_balance():
     assert "red row" in mixer.write(sidecar, {"red": [1.3, 0.0, 0.0]})["warning"]
 
 
+def test_colorfulness_and_brightness_rows():
+    assert mixer.read(_sidecar(with_module=False))["colorfulness"] == [0.0, 0.0, 0.0]
+    sidecar = _sidecar(params=_params(grey=(0.5, 0.5, 0.0)))
+    before = struct.unpack(FMT, sidecar.latest("channelmixerrgb").params)
+    result = mixer.write(sidecar, {"colorfulness": [0.3, 0.0, -0.2], "brightness": [0.0, 0.2, 0.0]})
+    assert result["colorfulness"] == [0.3, 0.0, -0.2] and result["brightness"] == [0.0, 0.2, 0.0]
+    assert result["changed"] == ["colorfulness", "brightness"] and "warning" not in result
+    values = struct.unpack(FMT, sidecar.latest("channelmixerrgb").params)
+    assert values[12:15] == pytest.approx((0.3, 0.0, -0.2)) and values[16:19] == pytest.approx((0.0, 0.2, 0.0))
+    assert values[:12] == before[:12] and values[20:24] == before[20:24] and values[30:] == before[30:]
+    assert values[27:29] == (0, 0)                                    # taken as given, not averaged out
+    assert mixer.read(sidecar)["brightness"] == [0.0, 0.2, 0.0]
+    # a photo edited in darktable with "normalize" ticked: shown as darktable applies it
+    raw = list(before); raw[12:15] = [0.3, 0.0, 0.0]; raw[27] = 1
+    shown = mixer.read(_sidecar(params=struct.pack(FMT, *raw)))["colorfulness"]
+    assert shown == [0.2, -0.1, -0.1]
+
+
+def test_tool_takes_colorfulness_and_brightness(monkeypatch):
+    calls = _fake(monkeypatch, _sidecar())
+    reply = server.channel_mixer(colorfulness=[0.2, 0.2, 0.2], brightness=[0, 0, -0.2])
+    assert reply["ok"] and reply["result"]["changed"] == ["colorfulness", "brightness"]
+    assert calls == [("set_module_op", "channelmixerrgb", True), ("sidecar", True)]
+    assert server.channel_mixer(brightness=[0, 3, 0])["error"] == "bad_weights"
+    assert server.channel_mixer(colorfulness=[1, 2])["message"].startswith("colorfulness")
+
+
 def test_writing_needs_a_known_version_and_the_module_in_the_edit():
     with pytest.raises(masks.MaskError) as caught:
         mixer.write(_sidecar(with_module=False), {"grey": [1.0, 0.0, 0.0]})
