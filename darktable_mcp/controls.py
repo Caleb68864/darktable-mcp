@@ -394,6 +394,9 @@ the next preview shows no change.
   like a coloured filter (more red and less blue for a dark sky, more green for light foliage);
   `grey=[0, 0, 0]` returns to colour. Its `red` / `green` / `blue` rows mix or swap the colour
   channels.
+- A film or cinema look from a LUT file: `apply_lut()` lists the files in darktable's LUT folder,
+  `apply_lut(file="...")` applies one; soften it with `set_blend("lut3d", opacity=...)`. Do the
+  exposure and white balance first: a look is made for a normally exposed, neutral picture.
 - Beyond the everyday controls above, EVERY darktable module with sliders is drivable: `list_modules`
   (optionally `search="blur"`), then `describe_module("<module>")` for its settings and ranges, then
   `set_module_params("<module>", {"<setting>": value})`. Use this for bloom, soften, split-toning,

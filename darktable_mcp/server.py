@@ -22,6 +22,7 @@ from . import curves
 from . import framing
 from . import history
 from . import lens as lens_data
+from . import luts
 from . import masks
 from . import mixer
 from . import module_catalog
@@ -2247,6 +2248,77 @@ def channel_mixer(red: list[float] | None = None, green: list[float] | None = No
     if not enabled.get("ok"):
         return enabled
     return _sidecar_edit(lambda sidecar, _geometry: mixer.write(sidecar, rows))
+
+
+def _picture_fingerprint() -> list[int] | None:
+    """A coarse copy of darktable's current picture, to tell whether an edit changed anything."""
+    import io
+    from PIL import Image as PILImage
+    try:
+        with PILImage.open(io.BytesIO(_render_preview(256))) as picture:
+            return list(picture.convert("RGB").resize((24, 24)).tobytes())
+    except Exception:  # noqa: BLE001 - only a check; never let it break the edit
+        return None
+
+
+@mcp.tool()
+def apply_lut(file: str = "", search: str = "", color_space: str = "sRGB",
+              interpolation: str = "tetrahedral") -> dict[str, Any]:
+    """Give the photo a colour look from a LUT file (film emulations, cinematic grades, creative
+    looks): darktable's LUT 3D module. Works with .cube, .3dl and .png (HaldCLUT) files.
+
+    darktable only reads LUTs from inside ONE folder, its "3D lut root folder" (preferences >
+    processing). This tool finds that folder from darktable's settings or the DARKTABLE_LUT_DIR
+    environment variable; if neither is set it says how to set it up.
+    - No arguments: the LUT folder, the files in it, and the LUT the photo uses now.
+    - search="kodak": only the files whose path contains every word.
+    - file="<path as listed>": apply that LUT (replaces the one in use) and switch the module on.
+    color_space: the colour space the LUT was MADE for; nearly every downloadable look is "sRGB"
+    (default). Others: "Adobe RGB", "gamma Rec709 RGB", "linear Rec709 RGB", "linear Rec2020 RGB",
+    "linear ProPhoto RGB". The wrong one gives washed-out or harsh colours.
+    interpolation: "tetrahedral" (default, best), "trilinear", "pyramid".
+    The LUT acts after the tone mapper, on the finished picture. A look that is too strong can be
+    dialled back with `set_blend("lut3d", opacity=50)`; masks work on it; `set_module("lut3d",
+    false)` removes the look. Look at `get_preview` afterwards. If the result carries a `warning`
+    that nothing changed, darktable's own LUT folder is not the one this tool was told.
+    """
+    folder, source = luts.lut_folder()
+    if folder is None or not folder.is_dir():
+        message = ("darktable's LUT folder is not set up" if folder is None
+                   else f"the LUT folder {folder} (from {source}) does not exist")
+        return {"ok": False, "error": "no_lut_folder", "message": message, "hint": luts.NO_FOLDER_HINT}
+    if not isinstance(file, str) or not file.strip():
+        current = _sidecar_edit(lambda sidecar, _geometry: luts.read(sidecar), write=False)
+        listing = luts.list_luts(folder, search if isinstance(search, str) else "")
+        listing["folder_from"] = source
+        listing["in_use"] = current["result"] if current.get("ok") else None
+        return {"ok": True, "result": listing}
+    if color_space not in luts.COLOR_SPACES:
+        return {"ok": False, "error": "bad_color_space", "message": f"color_space must be one of {luts.COLOR_SPACES}"}
+    if interpolation not in luts.INTERPOLATIONS:
+        return {"ok": False, "error": "bad_interpolation",
+                "message": f"interpolation must be one of {luts.INTERPOLATIONS}"}
+    try:
+        relative = luts.resolve(folder, file)
+    except masks.MaskError as exc:
+        return {"ok": False, "error": exc.code, "message": str(exc), **({"hint": exc.hint} if exc.hint else {})}
+    # switch a LUT already in use off first, so that "before" is the picture without any look
+    enabled = _guard(lambda: bridge.call("set_module_op", luts.OPERATION, False))
+    if not enabled.get("ok"):
+        return enabled
+    before = _picture_fingerprint()
+    enabled = _guard(lambda: bridge.call("set_module_op", luts.OPERATION, True))
+    if not enabled.get("ok"):
+        return enabled
+    reply = _sidecar_edit(lambda sidecar, _geometry: luts.write(sidecar, relative, color_space, interpolation))
+    if reply.get("ok"):
+        after = _picture_fingerprint()
+        if before is not None and after is not None and max(abs(a - b) for a, b in zip(before, after)) <= 1:
+            reply["result"]["warning"] = (
+                f"the picture did not change. darktable's own '3D lut root folder' is probably not {folder} "
+                f"(this tool took that from {source}); set it in darktable's preferences > processing and "
+                f"restart darktable. (A LUT that changes nothing would look the same.)")
+    return reply
 
 
 def _action_position(operation: str, instance: int) -> tuple[int, dict[str, Any] | None]:
