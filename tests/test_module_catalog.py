@@ -240,3 +240,48 @@ def test_a_setting_hidden_by_something_outside_the_module_says_so(bridge):
     reply = server.set_module_params("demosaic", {"color_smoothing": "twice"})
     assert reply["ok"] is False and "dual or passthrough" in reply["message"] and "`demosaic`" in reply["message"]
     assert [call[1] for call in bridge.calls].count("iop/demosaic/color smoothing") == 1
+
+
+def _vignette_sidecar(autoratio: int = 0, version: int = 4):
+    import struct
+    from tests.test_masks import _entry, _xmp
+    params = struct.pack("<6fi2f2i", 80.0, 50.0, -0.5, -0.5, 0.0, 0.0, autoratio, 1.0, 1.0, 0, 1)
+    return masks.Sidecar.parse(_xmp([_entry(0, "vignette", params, version)]))
+
+
+def test_a_setting_actions_cannot_reach_is_written_to_the_sidecar(bridge, monkeypatch):
+    import struct
+    sidecar = _vignette_sidecar()
+    monkeypatch.setattr(server, "_sidecar_edit",
+                        lambda run, write=True: {"ok": True, "result": run(sidecar, None)})
+    reply = server.set_module_params("vignette", {"width/height ratio": 0.6, "brightness": -0.3})
+    assert reply["ok"] and reply["result"]["applied"] == {"brightness": -0.3, "width_height_ratio": 0.6}
+    assert "warnings" not in reply["result"]
+    # the action setting goes first, the stored one is never sent as an action
+    assert bridge.calls == [("set_param", "iop/vignette/brightness", "slider", -0.3, 0),
+                            ("set_module_op", "vignette", True)]
+    values = struct.unpack("<6fi2f2i", sidecar.latest("vignette").params)
+    assert values[7] == pytest.approx(0.6) and values[:4] == (80.0, 50.0, -0.5, -0.5) and values[8:] == (1.0, 0, 1)
+    clamped = server.set_module_params("vignette", {"width_height_ratio": 5})["result"]
+    assert clamped["applied"] == {"width_height_ratio": 2.0} and clamped["clamped"] == ["width_height_ratio"]
+    described = {c["name"]: c for c in server.describe_module("vignette")["result"]["controls"]}
+    assert "narrower" in described["width_height_ratio"]["note"]
+
+
+def test_the_stored_setting_warns_when_ignored_and_refuses_what_it_cannot_read(bridge, monkeypatch):
+    sidecar = _vignette_sidecar(autoratio=1)
+    monkeypatch.setattr(server, "_sidecar_edit",
+                        lambda run, write=True: {"ok": True, "result": run(sidecar, None)})
+    reply = server.set_module_params("vignette", {"width_height_ratio": 0.6})
+    assert reply["ok"] and "automatic ratio is on" in reply["result"]["warnings"][0]
+    old = _vignette_sidecar(version=3)
+
+    def edit(run, write=True):
+        try:
+            return {"ok": True, "result": run(old, None)}
+        except masks.MaskError as exc:
+            return {"ok": False, "error": exc.code, "message": str(exc)}
+
+    monkeypatch.setattr(server, "_sidecar_edit", edit)
+    reply = server.set_module_params("vignette", {"width_height_ratio": 0.6})
+    assert reply["ok"] is False and "version 3" in reply["message"]

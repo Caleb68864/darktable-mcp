@@ -800,6 +800,7 @@ MODULES: dict[str, dict[str, Any]] = {
             'saturation': {'path': 'iop/vignette/saturation', 'kind': 'slider', 'min': -1, 'max': 1, 'default': -0.5},
             'shape': {'path': 'iop/vignette/shape', 'kind': 'slider', 'min': 0, 'max': 5, 'default': 1},
             'automatic_ratio': {'path': 'iop/vignette/automatic ratio', 'kind': 'toggle', 'default': False},
+            'width_height_ratio': {'path': 'iop/vignette/width/height ratio', 'kind': 'slider', 'min': 0, 'max': 2, 'default': 1, 'sidecar': {'version': 4, 'format': '<6fi2f2i', 'index': 7, 'ignored_if': (6, 'automatic ratio is on: darktable ignores the width/height ratio until it is switched off')}, 'hint': '1 = as wide as high; below 1 the vignette gets narrower (0.5 = half as wide as high), above 1 it gets flatter (1.5 = half as high as wide)'},
             'dithering': {'path': 'iop/vignette/dithering', 'kind': 'dropdown', 'options': ['off', '8-bit output', '16-bit output']},
             'horizontal_center': {'path': 'iop/vignette/horizontal center', 'kind': 'slider', 'min': -1, 'max': 1},
             'vertical_center': {'path': 'iop/vignette/vertical center', 'kind': 'slider', 'min': -1, 'max': 1},
