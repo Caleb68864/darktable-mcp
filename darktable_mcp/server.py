@@ -1937,7 +1937,41 @@ def _describe_control(name: str, control: dict[str, Any]) -> dict[str, Any]:
         described["only_when"] = _when_text(control)
     elif control.get("needs"):
         described["only_when"] = control["needs"]
+    if control.get("hint"):
+        described["note"] = control["hint"]
     return described
+
+
+def _write_sidecar_field(operation: str, key: str, control: dict[str, Any], value: float) -> dict[str, Any]:
+    """Set one number of a module's stored settings in the sidecar: for a slider darktable's action
+    system cannot address (its name contains a slash). Returns {"applied": value} or {"error": text}."""
+    spec = control["sidecar"]
+    layout = struct.Struct(spec["format"])
+    enabled = _guard(lambda: bridge.call("set_module_op", operation, True))
+    if not enabled.get("ok"):
+        return {"error": enabled.get("message", "darktable did not switch the module on")}
+
+    def edit(sidecar: masks.Sidecar, _geometry: Any) -> dict[str, Any]:
+        item = sidecar.latest(operation)
+        if item is None:
+            raise masks.MaskError("not_in_edit", f"{operation} is not part of this photo's edit yet")
+        if item.modversion != spec["version"] or len(item.params) != layout.size:
+            raise masks.MaskError("unsupported_module_version",
+                                  f"{operation} is stored as version {item.modversion} ({len(item.params)} bytes); "
+                                  f"only version {spec['version']} of darktable 5.6 is understood")
+        values = list(layout.unpack(item.params))
+        values[spec["index"]] = float(value)
+        attributes = masks._entry_attributes(item)
+        attributes["params"] = masks.encode_blob(layout.pack(*values))
+        attributes["enabled"] = "1"
+        sidecar.append_history(attributes, sidecar.forms())
+        ignored = spec.get("ignored_if")
+        return {"ignored": ignored[1]} if ignored and values[ignored[0]] else {}
+
+    reply = _sidecar_edit(edit)
+    if not reply.get("ok"):
+        return {"error": reply.get("message", "the sidecar could not be written")}
+    return {"applied": float(value), **reply["result"]}
 
 
 def _when_text(control: dict[str, Any]) -> str:
@@ -2058,8 +2092,11 @@ def set_module_params(module: str, params: dict, instance: int = 0) -> dict[str,
     applied: dict[str, Any] = {}
     clamped: list[str] = []
     failed: dict[str, str] = {}
+    warnings: list[str] = []
     try:
         for key, control, value in _switches_first(wanted):
+            if control.get("sidecar"):
+                continue                      # written below, once the action settings are in
             reply = bridge.call("set_param", control["path"], control["kind"], value, position, timeout=60)
             if control.get("when") and isinstance(reply, dict) and reply.get("error"):
                 # darktable may still be redrawing the module after the switch that reveals this one
@@ -2091,6 +2128,22 @@ def set_module_params(module: str, params: dict, instance: int = 0) -> dict[str,
                     applied[key] = value
             else:
                 applied[key] = bool(reply.get("state"))
+        for key, control, value in wanted:
+            if not control.get("sidecar"):
+                continue
+            if instance:
+                failed[key] = "this setting can only be set on the module's first instance"
+                continue
+            inside = min(max(value, control["min"]), control["max"])
+            if inside != value:
+                clamped.append(key)
+            reply = _write_sidecar_field(operation, key, control, inside)
+            if reply.get("error"):
+                failed[key] = reply["error"]
+                continue
+            applied[key] = reply["applied"]
+            if reply.get("ignored"):
+                warnings.append(f"{key}: {reply['ignored']}")
     except Exception as exc:  # noqa: BLE001 - tools must never raise; report instead
         payload = _error_payload(exc)
         payload["applied_before_error"] = applied
@@ -2100,6 +2153,8 @@ def set_module_params(module: str, params: dict, instance: int = 0) -> dict[str,
         result["instance"] = instance
     if clamped:
         result["clamped"] = clamped
+    if warnings:
+        result["warnings"] = warnings
     if failed:
         result["failed"] = failed
     if not applied:
