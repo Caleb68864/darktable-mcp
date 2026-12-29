@@ -27,31 +27,54 @@ _SPACES = {1: "Lab, linked channels", 0: "Lab, independent channels", 2: "XYZ, l
 MIN_GAP = 0.5      # lightness units between two points
 
 
-def clean_points(points: Any) -> list[tuple[float, float]]:
-    """Validate [[input, output], ...] (lightness 0-100) and anchor the ends. Raises ValueError."""
+AB_LIMIT = 128.0   # the a and b axes run from -128 to 128
+AB_MIN_GAP = 1.0
+LAB_INDEPENDENT = 0  # "Lab, independent channels": the a and b curves are used
+COLOR_AXES = ("a", "b")
+
+
+def clean_points(points: Any, low: float = 0.0, high: float = 100.0, gap: float = MIN_GAP
+                 ) -> list[tuple[float, float]]:
+    """Validate [[input, output], ...] (lightness 0-100 unless another range is given) and anchor the
+    ends on the diagonal. Raises ValueError."""
     if not isinstance(points, list) or not points:
         raise ValueError("points must be a list of [input, output] pairs, e.g. [[25, 20], [75, 82]]")
     cleaned = []
     for point in points:
         if (not isinstance(point, (list, tuple)) or len(point) != 2
                 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v != v for v in point)):
-            raise ValueError("each point must be [input, output], two numbers from 0 to 100")
+            raise ValueError(f"each point must be [input, output], two numbers from {low:g} to {high:g}")
         x, y = float(point[0]), float(point[1])
-        if not (0.0 <= x <= 100.0 and 0.0 <= y <= 100.0):
-            raise ValueError(f"point [{point[0]}, {point[1]}] is outside 0-100")
+        if not (low <= x <= high and low <= y <= high):
+            raise ValueError(f"point [{point[0]}, {point[1]}] is outside {low:g} to {high:g}")
         cleaned.append((x, y))
     cleaned.sort()
-    if cleaned[0][0] > 0.0:
-        cleaned.insert(0, (0.0, 0.0))          # black stays black unless a point at input 0 says otherwise
-    if cleaned[-1][0] < 100.0:
-        cleaned.append((100.0, 100.0))         # white stays white unless a point at input 100 says otherwise
+    if cleaned[0][0] > low:
+        cleaned.insert(0, (low, low))          # the low end stays unless a point at that input says otherwise
+    if cleaned[-1][0] < high:
+        cleaned.append((high, high))           # and so does the high end
     for (x0, _y0), (x1, _y1) in zip(cleaned, cleaned[1:]):
-        if x1 - x0 < MIN_GAP:
+        if x1 - x0 < gap:
             raise ValueError(f"two points have (nearly) the same input, {x0:g} and {x1:g}: keep inputs at least "
-                             f"{MIN_GAP:g} apart")
+                             f"{gap:g} apart")
     if len(cleaned) > MAX_NODES:
         raise ValueError(f"too many points: at most {MAX_NODES} including the two ends")
     return cleaned
+
+
+def clean_color_points(points: Any) -> list[tuple[float, float]]:
+    """The same for an a or b curve: [[input, output], ...] from -128 to 128."""
+    return clean_points(points, -AB_LIMIT, AB_LIMIT, AB_MIN_GAP)
+
+
+def _color_points(values: list[Any], channel: int) -> list[list[float]]:
+    base = 2 * MAX_NODES * channel
+    return [[round(256.0 * values[base + 2 * k] - AB_LIMIT, 2), round(256.0 * values[base + 2 * k + 1] - AB_LIMIT, 2)]
+            for k in range(values[120 + channel])]
+
+
+def _straight(nodes: list[list[float]]) -> bool:
+    return all(abs(x - y) < 0.01 for x, y in nodes)
 
 
 def _unpack(item: masks.HistoryItem) -> list[Any]:
@@ -66,10 +89,16 @@ def _unpack(item: masks.HistoryItem) -> list[Any]:
 def _describe(values: list[Any], enabled: bool) -> dict[str, Any]:
     count = values[120]
     nodes = [[round(100.0 * values[2 * k], 2), round(100.0 * values[2 * k + 1], 2)] for k in range(count)]
-    return {"module": OPERATION, "enabled": enabled, "points": nodes,
-            "interpolation": _INTERPOLATION_NAMES.get(values[123], str(values[123])),
-            "color_space": _SPACES.get(values[126], str(values[126])),
-            "is_straight": all(abs(x - y) < 0.01 for x, y in nodes)}
+    color = {name: _color_points(values, channel) for channel, name in enumerate(COLOR_AXES, start=1)}
+    used = values[126] == LAB_INDEPENDENT
+    result = {"module": OPERATION, "enabled": enabled, "points": nodes, **color,
+              "interpolation": _INTERPOLATION_NAMES.get(values[123], str(values[123])),
+              "color_space": _SPACES.get(values[126], str(values[126])),
+              "is_straight": _straight(nodes) and (not used or all(_straight(color[name]) for name in COLOR_AXES))}
+    if not used and not all(_straight(color[name]) for name in COLOR_AXES):
+        result["color_note"] = ("the a and b curves are stored but not used: the module is not in "
+                                "\"Lab, independent channels\"")
+    return result
 
 
 def _item(sidecar: masks.Sidecar) -> masks.HistoryItem:
@@ -82,31 +111,60 @@ def _item(sidecar: masks.Sidecar) -> masks.HistoryItem:
 def read_curve(sidecar: masks.Sidecar) -> dict[str, Any]:
     item = sidecar.latest(OPERATION)
     if item is None:
+        ends = [[-AB_LIMIT, -AB_LIMIT], [AB_LIMIT, AB_LIMIT]]
         return {"module": OPERATION, "enabled": False, "points": [[0.0, 0.0], [100.0, 100.0]],
-                "is_straight": True, "note": "the tone curve has not been used on this photo"}
+                "a": ends, "b": ends, "is_straight": True, "note": "the tone curve has not been used on this photo"}
     return _describe(_unpack(item), item.enabled)
 
 
-def write_curve(sidecar: masks.Sidecar, points: list[tuple[float, float]], interpolation: str = "smooth"
+def write_curve(sidecar: masks.Sidecar, points: list[tuple[float, float]] | None, interpolation: str = "smooth",
+                a: list[tuple[float, float]] | None = None, b: list[tuple[float, float]] | None = None
                 ) -> dict[str, Any]:
-    """Replace the lightness curve; the a and b curves and the other settings are kept, the colour
-    space is set to "Lab, linked channels" so that the curve means lightness in, lightness out."""
+    """Replace the curves given (lightness `points`, colour axes `a` and `b`); the others are kept.
+
+    While both colour curves are straight the colour space is "Lab, linked channels": the curve means
+    lightness in, lightness out, and saturation follows. As soon as one of them bends the module has
+    to be in "Lab, independent channels" (darktable ignores the a and b curves otherwise), where the
+    lightness curve changes lightness alone."""
     if interpolation not in INTERPOLATIONS:
         raise MaskError("bad_interpolation", f"interpolation must be one of {sorted(INTERPOLATIONS)}")
     item = _item(sidecar)
     values = _unpack(item)
-    for k in range(MAX_NODES):
-        x, y = points[k] if k < len(points) else (0.0, 0.0)
-        values[2 * k], values[2 * k + 1] = x / 100.0, y / 100.0
-    values[120] = len(points)
-    values[123] = INTERPOLATIONS[interpolation]
-    values[126] = LAB_LINKED
+    was_used = values[126] == LAB_INDEPENDENT
+    dropped = []
+    if points is not None:
+        for k in range(MAX_NODES):
+            x, y = points[k] if k < len(points) else (0.0, 0.0)
+            values[2 * k], values[2 * k + 1] = x / 100.0, y / 100.0
+        values[120] = len(points)
+        values[123] = INTERPOLATIONS[interpolation]
+    for channel, (name, given) in enumerate(zip(COLOR_AXES, (a, b)), start=1):
+        if given is None:
+            if was_used or _straight(_color_points(values, channel)):
+                continue
+            given = [(-AB_LIMIT, -AB_LIMIT), (AB_LIMIT, AB_LIMIT)]     # stored but never in effect
+            dropped.append(name)
+        base = 2 * MAX_NODES * channel
+        for k in range(MAX_NODES):
+            x, y = given[k] if k < len(given) else (-AB_LIMIT, -AB_LIMIT)
+            values[base + 2 * k], values[base + 2 * k + 1] = (x + AB_LIMIT) / 256.0, (y + AB_LIMIT) / 256.0
+        values[120 + channel] = len(given)
+        values[123 + channel] = INTERPOLATIONS[interpolation]
+    bent = [name for channel, name in enumerate(COLOR_AXES, start=1) if not _straight(_color_points(values, channel))]
+    values[126] = LAB_INDEPENDENT if bent else LAB_LINKED
     values[127] = 0            # no named preset: the curve is custom
     attributes = masks._entry_attributes(item)
     attributes["params"] = masks.encode_blob(_PARAMS.pack(*values))
     attributes["enabled"] = "1"
     num = sidecar.append_history(attributes, sidecar.forms())
-    return {**_describe(values, True), "history_item": num}
+    result = {**_describe(values, True), "history_item": num}
+    if bent:
+        result["note"] = ("a colour curve is in use, so the module works in \"Lab, independent channels\": the "
+                          "lightness curve changes lightness alone, saturation no longer follows it")
+    if dropped:
+        result["dropped"] = (f"the {' and '.join(dropped)} curve stored before was not in use (the module was in "
+                             f"another colour space) and was made straight")
+    return result
 
 
 # ---------------------------------------------------------------------------------------------

@@ -2102,10 +2102,11 @@ def set_module_params(module: str, params: dict, instance: int = 0) -> dict[str,
 
 
 @mcp.tool()
-def tone_curve(points: list[list[float]] | None = None, interpolation: str = "smooth") -> dict[str, Any]:
+def tone_curve(points: list[list[float]] | None = None, interpolation: str = "smooth",
+               a: list[list[float]] | None = None, b: list[list[float]] | None = None) -> dict[str, Any]:
     """Shape the photo's tones with a curve: darktable's tone curve module, for adjustments a single
     slider cannot make (lift only the deep shadows, flatten only the brightest tones, an S-curve with
-    a chosen pivot, a matte "faded" black).
+    a chosen pivot, a matte "faded" black). Its `a` and `b` curves reshape colour the same way.
 
     points: [[input, output], ...] in lightness 0-100 as the finished picture shows it (0 black, 50
     mid grey, 100 white; close to the `luminance` numbers of `measure_photo`). A point says "tones
@@ -2117,21 +2118,41 @@ def tone_curve(points: list[list[float]] | None = None, interpolation: str = "sm
     - tame highlights only: [[50, 50], [85, 78]]            - faded/matte blacks: [[0, 8], [30, 30], [60, 60]]
     A point ON the diagonal ([50, 50]) pins those tones: without one, a change at one end leans on
     the rest of the curve a little (a lifted black darkened the midtones by 1.6 in a test).
-    Each call REPLACES the whole curve (give all the points you want). Keep outputs rising with the
-    inputs: a curve that goes down inverts tones. `points=[[0, 0], [100, 100]]` is a straight line (no
-    change). Without `points` the current curve is returned and nothing changes.
+    Keep outputs rising with the inputs: a curve that goes down inverts tones.
+    `points=[[0, 0], [100, 100]]` is a straight line (no change).
+    a, b: curves on the two colour axes of Lab, [[input, output], ...] from -128 to 128 with 0 =
+    no colour (grey). `a` runs from green (negative) to magenta/red (positive), `b` from blue
+    (negative) to yellow (positive); vivid colours of a photo reach about +-60 to 80. The ends
+    [-128, -128] and [128, 128] are kept unless given. Examples:
+    - more colour on one axis, greys kept: a=[[-40, -52], [0, 0], [40, 52]]
+    - less colour: b=[[-40, -30], [0, 0], [40, 30]]
+    - a cast over everything (warmer): b=[[0, 6]]       - cooler: b=[[0, -6]]
+    - strengthen only one side (richer yellows, blues kept): b=[[-40, -40], [0, 0], [40, 55]]
+    - mute only the greens: a=[[-50, -30], [0, 0], [40, 40]]
+    Give [0, 0] whenever greys should stay neutral: without it they take a tint. To take a colour
+    curve away again pass its straight line, `a=[[-128, -128], [128, 128]]`.
+    Each of `points`, `a`, `b` REPLACES that whole curve (give all its points); the ones not given
+    are kept. With none of them the current curves are returned and nothing changes.
     interpolation: "smooth" (default, never overshoots), "cubic" or "catmull-rom" (rounder, can
-    overshoot between far-apart points).
-    The curve works on lightness after the tone mapper, colours keep their saturation in step
-    ("Lab, linked channels"). It supports masks like any module (module name "tonecurve"). Look at
-    `get_preview` afterwards; `set_module("tone curve", false)` switches it off.
+    overshoot between far-apart points); applies to the curves given in this call.
+    The module works after the tone mapper. While `a` and `b` are straight, colours keep their
+    saturation in step with the lightness curve ("Lab, linked channels"); once one of them bends
+    the module is switched to "Lab, independent channels" (darktable ignores them otherwise) and the
+    lightness curve changes lightness alone - the reply says so. It supports masks like any module
+    (module name "tonecurve"). Look at `get_preview` afterwards; `set_module("tone curve", false)`
+    switches it off.
     """
-    if points is None:
+    if points is None and a is None and b is None:
         return _sidecar_edit(lambda sidecar, _geometry: curves.read_curve(sidecar), write=False)
-    try:
-        cleaned = curves.clean_points(points)
-    except ValueError as exc:
-        return {"ok": False, "error": "bad_points", "message": str(exc)}
+    cleaned: dict[str, Any] = {"points": None, "a": None, "b": None}
+    for name, given, clean in (("points", points, curves.clean_points), ("a", a, curves.clean_color_points),
+                               ("b", b, curves.clean_color_points)):
+        if given is None:
+            continue
+        try:
+            cleaned[name] = clean(given)
+        except ValueError as exc:
+            return {"ok": False, "error": "bad_points", "message": f"{name}: {exc}"}
     if not isinstance(interpolation, str) or interpolation not in curves.INTERPOLATIONS:
         return {"ok": False, "error": "bad_interpolation",
                 "message": f"interpolation must be one of {sorted(curves.INTERPOLATIONS)}"}
@@ -2139,9 +2160,14 @@ def tone_curve(points: list[list[float]] | None = None, interpolation: str = "sm
     enabled = _guard(lambda: bridge.call("set_module_op", curves.OPERATION, True))
     if not enabled.get("ok"):
         return enabled
-    reply = _sidecar_edit(lambda sidecar, _geometry: curves.write_curve(sidecar, cleaned, interpolation))
-    if reply.get("ok") and any(y1 < y0 for (_x0, y0), (_x1, y1) in zip(cleaned, cleaned[1:])):
-        reply["result"]["warning"] = "the curve goes down between two points, which inverts those tones"
+    reply = _sidecar_edit(lambda sidecar, _geometry: curves.write_curve(
+        sidecar, cleaned["points"], interpolation, cleaned["a"], cleaned["b"]))
+    falling = [name for name, curve in cleaned.items()
+               if curve and any(y1 < y0 for (_x0, y0), (_x1, y1) in zip(curve, curve[1:]))]
+    if reply.get("ok") and falling:
+        reply["result"]["warning"] = ("the curve goes down between two points, which inverts those "
+                                      + ("tones" if falling == ["points"] else "tones or colours")
+                                      + f" ({', '.join(falling)})")
     return reply
 
 
