@@ -77,6 +77,9 @@ MODULES: dict[str, dict[str, Any]] = {
         'masks': True,
         'controls': {
             'preserve_colors': {'path': 'iop/basecurve/preserve colors', 'kind': 'dropdown', 'options': ['none', 'luminance', 'max RGB', 'average RGB', 'sum RGB', 'norm RGB', 'basic power']},
+            'fusion': {'path': 'iop/basecurve/fusion', 'kind': 'dropdown', 'options': ['none', 'two exposures', 'three exposures'], 'sidecar': {'version': 6, 'format': '<120f3i3iiffi', 'index': 126}, 'hint': 'blends the photo with one or two copies of itself pushed by exposure_shift: compresses a high dynamic range (opens shadows with exposure_bias 1, recovers highlights with -1)'},
+            'exposure_shift': {'path': 'iop/basecurve/exposure shift', 'kind': 'slider', 'min': 0.01, 'max': 4, 'default': 1, 'unit': 'EV', 'sidecar': {'version': 6, 'format': '<120f3i3iiffi', 'index': 127, 'ignored_unless': (126, "fusion is 'none': the exposure shift has no effect until fusion is switched on")}},
+            'exposure_bias': {'path': 'iop/basecurve/exposure bias', 'kind': 'slider', 'min': -1, 'max': 1, 'default': 1, 'sidecar': {'version': 6, 'format': '<120f3i3iiffi', 'index': 128, 'ignored_unless': (126, "fusion is 'none': the exposure bias has no effect until fusion is switched on")}, 'hint': '1 = the copies are brighter (opens shadows), -1 = darker (protects highlights), 0 = one of each side'},
         },
     },
     'bilat': {

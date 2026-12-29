@@ -1942,9 +1942,9 @@ def _describe_control(name: str, control: dict[str, Any]) -> dict[str, Any]:
     return described
 
 
-def _write_sidecar_field(operation: str, key: str, control: dict[str, Any], value: float) -> dict[str, Any]:
-    """Set one number of a module's stored settings in the sidecar: for a slider darktable's action
-    system cannot address (its name contains a slash). Returns {"applied": value} or {"error": text}."""
+def _write_sidecar_field(operation: str, key: str, control: dict[str, Any], value: Any) -> dict[str, Any]:
+    """Set one stored setting of a module in the sidecar: for a slider or dropdown darktable's action
+    system cannot address. Returns {"applied": value} or {"error": text}."""
     spec = control["sidecar"]
     layout = struct.Struct(spec["format"])
     enabled = _guard(lambda: bridge.call("set_module_op", operation, True))
@@ -1960,18 +1960,22 @@ def _write_sidecar_field(operation: str, key: str, control: dict[str, Any], valu
                                   f"{operation} is stored as version {item.modversion} ({len(item.params)} bytes); "
                                   f"only version {spec['version']} of darktable 5.6 is understood")
         values = list(layout.unpack(item.params))
-        values[spec["index"]] = float(value)
+        values[spec["index"]] = control["options"].index(value) if control["kind"] == "dropdown" else float(value)
         attributes = masks._entry_attributes(item)
         attributes["params"] = masks.encode_blob(layout.pack(*values))
         attributes["enabled"] = "1"
         sidecar.append_history(attributes, sidecar.forms())
-        ignored = spec.get("ignored_if")
-        return {"ignored": ignored[1]} if ignored and values[ignored[0]] else {}
+        ignored, unless = spec.get("ignored_if"), spec.get("ignored_unless")
+        if ignored and values[ignored[0]]:
+            return {"ignored": ignored[1]}
+        if unless and not values[unless[0]]:
+            return {"ignored": unless[1]}
+        return {}
 
     reply = _sidecar_edit(edit)
     if not reply.get("ok"):
         return {"error": reply.get("message", "the sidecar could not be written")}
-    return {"applied": float(value), **reply["result"]}
+    return {"applied": value, **reply["result"]}
 
 
 def _when_text(control: dict[str, Any]) -> str:
@@ -2128,15 +2132,17 @@ def set_module_params(module: str, params: dict, instance: int = 0) -> dict[str,
                     applied[key] = value
             else:
                 applied[key] = bool(reply.get("state"))
-        for key, control, value in wanted:
+        for key, control, value in sorted(wanted, key=lambda entry: entry[1]["kind"] != "dropdown"):
             if not control.get("sidecar"):
                 continue
             if instance:
                 failed[key] = "this setting can only be set on the module's first instance"
                 continue
-            inside = min(max(value, control["min"]), control["max"])
-            if inside != value:
-                clamped.append(key)
+            inside = value
+            if control["kind"] == "slider":
+                inside = min(max(value, control["min"]), control["max"])
+                if inside != value:
+                    clamped.append(key)
             reply = _write_sidecar_field(operation, key, control, inside)
             if reply.get("error"):
                 failed[key] = reply["error"]

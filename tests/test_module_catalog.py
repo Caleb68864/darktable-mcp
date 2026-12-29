@@ -285,3 +285,24 @@ def test_the_stored_setting_warns_when_ignored_and_refuses_what_it_cannot_read(b
     monkeypatch.setattr(server, "_sidecar_edit", edit)
     reply = server.set_module_params("vignette", {"width_height_ratio": 0.6})
     assert reply["ok"] is False and "version 3" in reply["message"]
+
+
+def test_base_curve_fusion_is_stored_through_the_sidecar(bridge, monkeypatch):
+    import struct
+    from tests.test_masks import _entry, _xmp
+    layout = "<120f3i3iiffi"
+    params = struct.pack(layout, *([0.0] * 120), 2, 0, 0, 2, 2, 2, 0, 1.0, 1.0, 1)
+    sidecar = masks.Sidecar.parse(_xmp([_entry(0, "basecurve", params, 6)]))
+    monkeypatch.setattr(server, "_sidecar_edit",
+                        lambda run, write=True: {"ok": True, "result": run(sidecar, None)})
+    alone = server.set_module_params("base curve", {"exposure_shift": 2})["result"]
+    assert alone["applied"] == {"exposure_shift": 2.0} and "fusion is 'none'" in alone["warnings"][0]
+    # given together, fusion is written first whatever the order, so nothing is reported as ignored
+    reply = server.set_module_params("base curve", {"exposure bias": 0.5, "exposure_shift": 9, "fusion": "Three exposures"})
+    result = reply["result"]
+    assert result["applied"] == {"fusion": "three exposures", "exposure_bias": 0.5, "exposure_shift": 4.0}
+    assert result["clamped"] == ["exposure_shift"] and "warnings" not in result
+    values = struct.unpack(layout, sidecar.latest("basecurve").params)
+    assert values[120:] == (2, 0, 0, 2, 2, 2, 2, 4.0, 0.5, 1)
+    assert all(call[0] == "set_module_op" for call in bridge.calls)          # never sent as actions
+    assert server.set_module_params("base curve", {"fusion": "four exposures"})["error"] == "bad_value"
