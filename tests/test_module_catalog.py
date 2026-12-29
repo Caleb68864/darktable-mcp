@@ -306,3 +306,12 @@ def test_base_curve_fusion_is_stored_through_the_sidecar(bridge, monkeypatch):
     assert values[120:] == (2, 0, 0, 2, 2, 2, 2, 4.0, 0.5, 1)
     assert all(call[0] == "set_module_op" for call in bridge.calls)          # never sent as actions
     assert server.set_module_params("base curve", {"fusion": "four exposures"})["error"] == "bad_value"
+
+
+def test_reading_a_control_never_performs_its_default_effect():
+    """A read with size 0 opened the slider's or dropdown's popup in darktable (seen in screenshots of
+    5.6.0, and one crash while such a popup was drawn); the helper reads with NaN instead."""
+    lua = (Path(server.__file__).parent / "lua" / "dtmcp.lua").read_text(encoding="utf-8")
+    assert "local READ = 0 / 0" in lua
+    reads = re.findall(r'dt\.gui\.action\([^\n]*"(?:value|selection)", "", ([^)]+)\)', lua)
+    assert len(reads) >= 6 and set(reads) == {"READ"}

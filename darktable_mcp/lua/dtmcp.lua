@@ -7,6 +7,11 @@ local dt = require "darktable"
 dtmcp = dtmcp or {}
 dtmcp._current = dtmcp._current or nil  -- last image opened in the darkroom by us
 
+-- Size argument for reading a control without acting on it. Any real number, 0 included, makes
+-- darktable PERFORM the control's default effect, which for sliders and dropdowns is "popup": the
+-- control's popup then opens on the user's screen after every read. NaN means "read only".
+local READ = 0 / 0
+
 -- ---- minimal JSON encoder ------------------------------------------------
 
 local function esc(s)
@@ -118,7 +123,7 @@ function dtmcp._wait_ready()
   local darkroom = dt.gui.views.darkroom
   for _ = 1, 80 do
     local ok = (dt.gui.current_view() == darkroom)
-    local val = dt.gui.action("iop/exposure/exposure", 0, "value", "", 0)
+    local val = dt.gui.action("iop/exposure/exposure", 0, "value", "", READ)
     if ok and val == val then break end  -- val==val is false only for nan
     dt.control.sleep(50)
   end
@@ -447,7 +452,7 @@ function dtmcp.adjust(control, direction, amount)
   local module = path:gsub("/[^/]*$", "")
   dt.gui.action(module, 0, "enable", "on", 1)       -- ensure module enabled (element "on" is rejected)
   dt.gui.action(path, 0, "value", effect, amount)   -- the live nudge
-  local value = dt.gui.action(path, 0, "value", "", 0)
+  local value = dt.gui.action(path, 0, "value", "", READ)
   if type(value) ~= "number" or value ~= value then
     return encode({ error = "control readback was nil or invalid after adjustment", where = "adjust" })
   end
@@ -487,7 +492,7 @@ local function set_control_value(control, value, position)
   -- "set" returns the value darktable actually applied, in real units and after clamping to the
   -- slider's limits; the plain "value" readback is only a position (0..1, plus flag bits).
   local applied = dt.gui.action(path, position, "value", "set", value)
-  local readback = dt.gui.action(path, position, "value", "", 0)
+  local readback = dt.gui.action(path, position, "value", "", READ)
   if type(readback) ~= "number" or readback ~= readback then
     return { ok = false, path = path, readback = nil, error = "control readback was nil or invalid" }
   end
@@ -522,12 +527,12 @@ function dtmcp.set_param(path, kind, value, position)
   local function number(x) if type(x) == "number" and x == x then return x end return nil end
   if kind == "slider" then
     local applied = number(dt.gui.action(path, position, "value", "set", tonumber(value)))
-    local readback = number(dt.gui.action(path, position, "value", "", 0))
+    local readback = number(dt.gui.action(path, position, "value", "", READ))
     if not readback then return encode({ error = "darktable did not accept this control on this photo" }) end
     return encode({ applied = applied })
   elseif kind == "dropdown" then
     dt.gui.action(path, position, "selection", "item:" .. tostring(value), 1)
-    local readback = number(dt.gui.action(path, position, "selection", "", 0))
+    local readback = number(dt.gui.action(path, position, "selection", "", READ))
     if not readback then return encode({ error = "darktable did not accept this control on this photo" }) end
     return encode({ index = math.floor(-readback - 1 + 0.5) })
   elseif kind == "toggle" then
@@ -648,7 +653,7 @@ local TONE_CONTRAST = CONTROLS.tone_mask_contrast
 
 -- Slider position 0..1 (the readback also carries flag bits +2/+4).
 local function slider_position(path)
-  local v = dt.gui.action(path, 0, "value", "", 0)
+  local v = dt.gui.action(path, 0, "value", "", READ)
   if type(v) ~= "number" or v ~= v then return nil end
   return v % 2.0
 end
