@@ -23,6 +23,7 @@ from . import curves
 from . import framing
 from . import history
 from . import lens as lens_data
+from . import levels
 from . import luts
 from . import masks
 from . import mixer
@@ -2303,6 +2304,53 @@ def channel_mixer(red: list[float] | None = None, green: list[float] | None = No
     if not enabled.get("ok"):
         return enabled
     return _sidecar_edit(lambda sidecar, _geometry: mixer.write(sidecar, rows))
+
+
+@mcp.tool()
+def rgb_levels(black: float | None = None, grey: float | None = None, white: float | None = None,
+               channel: str = "all", preserve_colors: str | None = None) -> dict[str, Any]:
+    """Set the black, grey and white points of the photo open in the darkroom: darktable's rgb
+    levels module. Stretches a flat photo to full contrast, or removes a colour cast per channel.
+
+    black, white: the input values that become pure black and pure white, 0 to 1. Raising black
+    (0.02-0.1) deepens the shadows and cuts haze; lowering white (0.6-0.95) brightens the photo
+    until that value is white. Everything below black is clipped. Go in small steps.
+    The values are linear light, not the brightness you see: a mid grey is about 0.18, and 0.5
+    is already a light tone (188 of 255 on screen), so white=0.5 clips everything lighter.
+    grey: where the middle tone sits, between black and white. Halfway between them changes
+    nothing; nearer to black brightens the midtones, nearer to white darkens them. It is strong:
+    with black 0 and white 1, grey 0.45 or 0.55 is a clear change and 0.3 or 0.7 a drastic one.
+    When you move only black or white, grey keeps its relative place between them.
+    channel: "all" (one set of points for red, green and blue) or "red", "green", "blue" for that
+    channel alone, e.g. channel="blue", white=0.9 strengthens blue in the highlights (less yellow).
+    Using one channel makes the three independent; "all" links them again.
+    preserve_colors (with "all"): "luminance" (default; colours keep their strength), "none"
+    (each channel on its own: brightening then washes colours out, by about a quarter in a
+    test), or "max RGB", "average RGB", "sum RGB", "norm RGB", "basic power", which keep the
+    colours like "luminance" but brighten a little less.
+    A point you do not give is kept. Without black, grey, white and preserve_colors the current
+    points are returned and nothing changes. `set_module("rgblevels", false)` switches it off.
+    Changing one channel shifts the other two a little on screen. Check the result with
+    `get_preview`. Masks work (module "rgblevels").
+    """
+    if all(value is None for value in (black, grey, white, preserve_colors)):
+        return _sidecar_edit(lambda sidecar, _geometry: levels.read(sidecar), write=False)
+    try:
+        if channel not in levels.CHANNELS:
+            raise masks.MaskError("bad_channel", f"channel must be one of {levels.CHANNELS}")
+        if preserve_colors is not None and preserve_colors not in levels.PRESERVE:
+            raise masks.MaskError("bad_preserve_colors", f"preserve_colors must be one of {levels.PRESERVE}")
+        levels.place((0.0, 0.5, 1.0), None, None, None)
+        for name, value in (("black", black), ("grey", grey), ("white", white)):
+            if value is not None:
+                levels._point(name, value)
+    except masks.MaskError as exc:
+        return {"ok": False, "error": exc.code, "message": str(exc)}
+    # the module has to be in the edit before its settings can be rewritten: switching it on puts it there
+    enabled = _guard(lambda: bridge.call("set_module_op", levels.OPERATION, True))
+    if not enabled.get("ok"):
+        return enabled
+    return _sidecar_edit(lambda sidecar, _geometry: levels.write(sidecar, channel, black, grey, white, preserve_colors))
 
 
 @mcp.tool()

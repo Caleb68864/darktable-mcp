@@ -364,6 +364,8 @@ change. The next hue on each side moves a good part of the way too (green -50 al
 third), hues further away barely at all, greys not at all: look at `get_preview`. For a colour limited
 by place, use a hue-based parametric mask instead.
 
+Levels: `rgb_levels(black, grey, white, channel)` sets black, grey and white points, for all channels
+or one (a flat, hazy photo: raise black a little, lower white; a cast: one channel).
 Colour by zone: `color_zones(select_by, saturation, lightness, hue_shift, width)` does the same kind
 of change with a chosen width and for several colours at once (`saturation=[["sky", 30]]`,
 `width=30` degrees leaves the neighbouring colours alone), and it can pick its zones by brightness or
