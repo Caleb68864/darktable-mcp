@@ -397,6 +397,8 @@ the next preview shows no change.
   grey at 50): tint only the shadows or only the highlights, split toning, a cast that sits in one
   tonal range. Raising a channel adds its colour, lowering adds the opposite (red/cyan,
   green/magenta, blue/yellow). Small moves (3-10). For an overall cast use the white balance tools.
+  `rgb_curve(all_channels=...)` is one curve for all three channels instead (contrast or brightness
+  on the colour channels, with `preserve_colors` choosing how colours are kept).
 - `lens_correction()` tells which camera and lens the lens correction uses and whether darktable has
   data for them; when the photo does not name its lens, `lens_correction(find="...")` searches the
   lens database and `lens_correction(lens="<exact name>")` chooses one. `show_effect("lens")`

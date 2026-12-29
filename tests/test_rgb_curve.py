@@ -161,3 +161,55 @@ def test_an_unknown_module_order_is_left_alone():
     sidecar.description.set(masks._DT + "iop_order_version", "2")          # a legacy order without a list
     result = curves.write_rgb_curve(sidecar, {"red": curves.clean_points([[50, 53]])})
     assert result["position"] == "unknown" and "moved" not in result and "position_note" in result
+
+
+def test_one_curve_for_all_channels_links_them():
+    sidecar = _sidecar()
+    result = curves.write_rgb_linked(sidecar, curves.clean_points([[25, 20], [75, 82]]), "cubic", "none")
+    assert result["mode"] == "RGB, linked channels" and result["preserve_colors"] == "none"
+    assert result["all_channels"] == [[0.0, 0.0], [25.0, 20.0], [75.0, 82.0], [100.0, 100.0]]
+    assert result["middle_grey_at_50"] is True and result["is_straight"] is False and "replaced" not in result
+    values = curves._RGB_PARAMS.unpack(masks.Sidecar.parse(sidecar.to_text()).latest("rgbcurve").params)
+    assert values[:8] == pytest.approx((0, 0, 0.25, 0.20, 0.75, 0.82, 1, 1))
+    assert values[120:] == (4, 2, 2, 0, 2, 2, 0, 1, 0)
+    assert curves.read_rgb_curve(sidecar)["all_channels"] == result["all_channels"]
+
+
+def test_preserve_colors_alone_keeps_the_linked_curve():
+    sidecar = _sidecar()
+    first = curves.write_rgb_linked(sidecar, curves.clean_points([[50, 60]]), "cubic")
+    assert first["preserve_colors"] == "luminance"                     # what the module had
+    second = curves.write_rgb_linked(sidecar, None, preserve_colors="max RGB")
+    assert second["all_channels"] == first["all_channels"] and second["preserve_colors"] == "max RGB"
+    values = curves._RGB_PARAMS.unpack(masks.Sidecar.parse(sidecar.to_text()).latest("rgbcurve").params)
+    assert values[123] == 0 and "replaced" not in second               # the curve keeps its interpolation
+
+
+def test_linked_and_separate_curves_replace_each_other_and_say_so():
+    sidecar = _sidecar()
+    curves.write_rgb_curve(sidecar, {"red": curves.clean_points([[75, 79]]), "blue": curves.clean_points([[75, 71]])})
+    with pytest.raises(masks.MaskError) as caught:
+        curves.write_rgb_linked(sidecar, None, preserve_colors="none")
+    assert caught.value.code == "bad_arguments"
+    linked = curves.write_rgb_linked(sidecar, curves.clean_points([[50, 55]]))
+    assert "red and blue" in linked["replaced"] and linked["green"] == linked["blue"] == STRAIGHT
+    back = curves.write_rgb_curve(sidecar, {"green": curves.clean_points([[50, 46]])})
+    assert back["mode"] == "RGB, independent channels" and back["red"] == STRAIGHT and "red" in back["note"]
+    with pytest.raises(masks.MaskError) as caught:
+        curves.write_rgb_linked(_sidecar(), [(0.0, 0.0), (100.0, 100.0)], preserve_colors="bright")
+    assert caught.value.code == "bad_preserve_colors"
+
+
+def test_tool_takes_one_curve_for_all_and_refuses_mixing(monkeypatch):
+    calls = _fake(monkeypatch, _sidecar())
+    reply = server.rgb_curve(all_channels=[[25, 20], [75, 82]], preserve_colors="luminance")
+    assert reply["ok"] and reply["result"]["all_channels"][1] == [25.0, 20.0] and "warning" not in reply["result"]
+    assert calls == [("set_module_op", "rgbcurve", True), ("sidecar", True)]
+    del calls[:]
+    assert server.rgb_curve(all_channels=[[50, 60]], red=[[50, 55]])["error"] == "bad_arguments"
+    assert server.rgb_curve(red=[[50, 55]], preserve_colors="none")["error"] == "bad_arguments"
+    assert server.rgb_curve(all_channels=[[50, 120]])["error"] == "bad_points"
+    assert server.rgb_curve(all_channels=[[50, 60]], preserve_colors="bright")["error"] == "bad_preserve_colors"
+    assert server.rgb_curve(all_channels=[[50, 60]], interpolation="wavy")["error"] == "bad_interpolation"
+    assert calls == []
+    assert "inverts" in server.rgb_curve(all_channels=[[30, 60], [70, 40]])["result"]["warning"]

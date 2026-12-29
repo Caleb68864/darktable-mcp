@@ -180,6 +180,8 @@ RGB_OPERATION = "rgbcurve"
 RGB_MODVERSION = 1
 _RGB_PARAMS = struct.Struct("<120f3i3i3i")
 CHANNELS = ("red", "green", "blue")
+RGB_LINKED = 0
+PRESERVE = ["none", "luminance", "max RGB", "average RGB", "sum RGB", "norm RGB", "basic power"]
 RGB_INDEPENDENT = 1      # "RGB, independent channels": each channel follows its own curve
 _STRAIGHT = [(0.0, 0.0), (100.0, 100.0)]
 
@@ -248,6 +250,8 @@ def _rgb_describe(values: list[Any], enabled: bool) -> dict[str, Any]:
     result["is_straight"] = all(abs(x - y) < 0.01
                                 for name in (CHANNELS if independent else CHANNELS[:1]) for x, y in result[name])
     if not independent:
+        result["all_channels"] = result["red"]
+        result["preserve_colors"] = PRESERVE[values[128]] if 0 <= values[128] < len(PRESERVE) else str(values[128])
         result["note"] = ("the module is in linked mode: the red curve is applied to all three channels "
                           "and the green and blue curves are ignored")
     return result
@@ -300,4 +304,54 @@ def write_rgb_curve(sidecar: masks.Sidecar, channels: dict[str, list[tuple[float
     if reset:
         result["note"] = (f"the module was set up differently before (linked channels or another scale), so the "
                           f"{' and '.join(reset)} curve was made straight")
+    return result
+
+
+def write_rgb_linked(sidecar: masks.Sidecar, points: list[tuple[float, float]] | None,
+                     interpolation: str = "smooth", preserve_colors: str | None = None) -> dict[str, Any]:
+    """One curve for all three channels ("RGB, linked channels"), with middle grey at 50 and the module
+    placed after the tone mapper. `points=None` keeps the linked curve and changes only how colours
+    are preserved. Curves of the separate channels are replaced: darktable ignores them in this mode."""
+    if interpolation not in INTERPOLATIONS:
+        raise MaskError("bad_interpolation", f"interpolation must be one of {sorted(INTERPOLATIONS)}")
+    if preserve_colors is not None and preserve_colors not in PRESERVE:
+        raise MaskError("bad_preserve_colors", f"preserve_colors must be one of {PRESERVE}")
+    item = sidecar.latest(RGB_OPERATION)
+    if item is None:
+        raise MaskError("not_in_edit", "the rgb curve is not part of this photo's edit yet")
+    values = _rgb_unpack(item)
+    same_setup = values[126] == RGB_LINKED and bool(values[127])
+    if points is None:
+        if not same_setup:
+            raise MaskError("bad_arguments", "preserve_colors only applies to the one curve for all channels: "
+                            "give all_channels as well")
+        points = [tuple(point) for point in _channel_points(values, 0)]
+        kind = values[123]
+    else:
+        kind = INTERPOLATIONS[interpolation]
+    replaced = [name for channel, name in enumerate(CHANNELS)
+                if (not same_setup or channel > 0)
+                and any(abs(x - y) >= 0.01 for x, y in _channel_points(values, channel))]
+    _set_channel(values, 0, points, kind)
+    for channel in (1, 2):
+        _set_channel(values, channel, _STRAIGHT, INTERPOLATIONS["smooth"])
+    values[126] = RGB_LINKED
+    values[127] = 1
+    if preserve_colors is not None:
+        values[128] = PRESERVE.index(preserve_colors)
+    moved = _move_after_tone_mapper(sidecar)
+    attributes = masks._entry_attributes(item)
+    attributes["params"] = masks.encode_blob(_RGB_PARAMS.pack(*values))
+    attributes["enabled"] = "1"
+    num = sidecar.append_history(attributes, sidecar.forms())
+    result = {**_rgb_describe(values, True), "position": _rgb_position(sidecar), "history_item": num}
+    result["note"] = "one curve is applied to all three channels"
+    if moved:
+        result["moved"] = "the rgb curve module was placed after the tone mapper in the pipeline"
+    if result["position"] != "after the tone mapper":
+        result["position_note"] = ("this photo's module order could not be read, so the module was left where it "
+                                   "is; if it runs before the tone mapper the curve acts much more strongly")
+    if replaced:
+        result["replaced"] = (f"the {' and '.join(replaced)} curve set before was replaced by the one curve for "
+                              f"all channels")
     return result
