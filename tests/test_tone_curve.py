@@ -139,3 +139,68 @@ def test_tool_stops_when_darktable_refuses_the_module(monkeypatch):
     monkeypatch.setattr(server.bridge, "call", lambda *a, **k: {"error": "no image open in the darkroom"})
     monkeypatch.setattr(server, "_sidecar_edit", lambda *a, **k: pytest.fail("edited"))
     assert server.tone_curve([[50, 60]])["ok"] is False
+
+
+def _ab_values(sidecar):
+    return curves._PARAMS.unpack(masks.Sidecar.parse(sidecar.to_text()).latest("tonecurve").params)
+
+
+def test_color_points_use_the_lab_axis_and_anchor_its_ends():
+    assert curves.clean_color_points([[0, 6]]) == [(-128.0, -128.0), (0.0, 6.0), (128.0, 128.0)]
+    assert curves.clean_color_points([[-128, -100], [128, 100]]) == [(-128.0, -100.0), (128.0, 100.0)]
+    for bad in ([[0, 200]], [[-130, 0]], [[0, 0], [0.5, 3]], "x", []):
+        with pytest.raises(ValueError):
+            curves.clean_color_points(bad)
+
+
+def test_reading_shows_the_color_curves():
+    default = curves.read_curve(_sidecar())
+    assert default["a"] == default["b"] == [[-128.0, -128.0], [0.0, 0.0], [128.0, 128.0]]
+    assert "color_note" not in default and default["is_straight"]
+    unused = curves.read_curve(_sidecar(with_curve=False))
+    assert unused["a"] == unused["b"] == [[-128.0, -128.0], [128.0, 128.0]]
+
+
+def test_a_color_curve_switches_to_independent_channels_and_keeps_the_rest():
+    sidecar = _sidecar()
+    curves.write_curve(sidecar, curves.clean_points([[25, 20]]))
+    result = curves.write_curve(sidecar, None, "cubic", b=curves.clean_color_points([[-40, -40], [0, 0], [40, 55]]))
+    assert result["color_space"] == "Lab, independent channels" and "independent" in result["note"]
+    assert result["points"] == [[0.0, 0.0], [25.0, 20.0], [100.0, 100.0]]          # lightness kept
+    assert result["b"] == [[-128.0, -128.0], [-40.0, -40.0], [0.0, 0.0], [40.0, 55.0], [128.0, 128.0]]
+    assert result["a"] == [[-128.0, -128.0], [0.0, 0.0], [128.0, 128.0]] and result["is_straight"] is False
+    values = _ab_values(sidecar)
+    assert values[80:90] == pytest.approx((0, 0, 88 / 256, 88 / 256, 0.5, 0.5, 168 / 256, 183 / 256, 1, 1))
+    assert values[120:127] == (3, 3, 5, 2, 2, 0, 0)       # L keeps "smooth", b takes "cubic", mode independent
+    # a later lightness-only call keeps the colour curve and the mode
+    later = curves.write_curve(sidecar, curves.clean_points([[50, 60]]))
+    assert later["b"] == result["b"] and later["color_space"] == "Lab, independent channels"
+
+
+def test_straightening_the_color_curves_links_the_channels_again():
+    sidecar = _sidecar()
+    curves.write_curve(sidecar, None, a=curves.clean_color_points([[0, 5]]))
+    result = curves.write_curve(sidecar, None, a=curves.clean_color_points([[-128, -128], [128, 128]]))
+    assert result["color_space"] == "Lab, linked channels" and "note" not in result and result["is_straight"]
+
+
+def test_color_curves_that_were_never_in_effect_are_dropped():
+    values = list(curves._PARAMS.unpack(_default_params()))
+    values[42], values[43] = 0.5, 0.6                      # a bent a curve, in "RGB, linked channels"
+    sidecar = _sidecar(params=curves._PARAMS.pack(*values))
+    assert "color_note" in curves.read_curve(sidecar)
+    result = curves.write_curve(sidecar, None, b=curves.clean_color_points([[0, 4]]))
+    assert "a curve" in result["dropped"] and result["a"] == [[-128.0, -128.0], [128.0, 128.0]]
+    assert result["b"][1] == [0.0, 4.0]
+
+
+def test_tool_takes_color_curves_alone_and_names_the_bad_one(monkeypatch):
+    calls = _fake(monkeypatch, _sidecar())
+    reply = server.tone_curve(a=[[-40, -52], [0, 0], [40, 52]])
+    assert reply["ok"] and reply["result"]["a"][1] == [-40.0, -52.0] and "warning" not in reply["result"]
+    assert reply["result"]["points"] == [[0.0, 0.0], [100.0, 100.0]]
+    assert calls == [("set_module_op", "tonecurve", True), ("sidecar", True)]
+    del calls[:]
+    bad = server.tone_curve([[50, 60]], b=[[0, 300]])
+    assert bad["error"] == "bad_points" and bad["message"].startswith("b:") and calls == []
+    assert "b" in server.tone_curve(b=[[-40, 40], [40, -40]])["result"]["warning"]

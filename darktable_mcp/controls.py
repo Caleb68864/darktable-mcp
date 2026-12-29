@@ -390,7 +390,9 @@ the next preview shows no change.
   input, which on a raw differs from the finished picture.
 - `tone_curve([[input, output], ...])` shapes tones with a curve (lightness 0-100): an S-curve with
   a chosen pivot, opening only the deep shadows, taming only the top highlights, matte blacks. Use
-  it when one slider cannot do it; take the inputs from `measure_photo` percentiles.
+  it when one slider cannot do it; take the inputs from `measure_photo` percentiles. Its `a=` and
+  `b=` curves do the same for colour (Lab axes, -128..128, 0 = grey; a: green to magenta, b: blue
+  to yellow): strengthen or mute one side of an axis, or shift everything for a cast.
 - `rgb_curve(red=..., green=..., blue=...)` gives each colour channel its own curve (0-100, middle
   grey at 50): tint only the shadows or only the highlights, split toning, a cast that sits in one
   tonal range. Raising a channel adds its colour, lowering adds the opposite (red/cyan,
