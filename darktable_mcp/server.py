@@ -2173,7 +2173,9 @@ def tone_curve(points: list[list[float]] | None = None, interpolation: str = "sm
 
 @mcp.tool()
 def rgb_curve(red: list[list[float]] | None = None, green: list[list[float]] | None = None,
-              blue: list[list[float]] | None = None, interpolation: str = "smooth") -> dict[str, Any]:
+              blue: list[list[float]] | None = None, interpolation: str = "smooth",
+              all_channels: list[list[float]] | None = None, preserve_colors: str | None = None
+              ) -> dict[str, Any]:
     """Shape the red, green and blue channels each with their own curve: darktable's rgb curve module
     in "independent channels" mode. For colour work no slider does: tint only the shadows or only
     the highlights, split toning, removing a cast that is only in the bright or only in the dark
@@ -2201,10 +2203,47 @@ def rgb_curve(red: list[list[float]] | None = None, green: list[list[float]] | N
     strong on screen as its numbers (the module works in a wider colour space than the screen), so
     give red smaller moves. Check with `get_preview` or `measure_photo` and adjust. Moving all three
     channels the same way changes brightness and contrast, not colour: use `tone_curve` for that.
+    all_channels: ONE curve for all three channels instead (darktable's "RGB, linked channels"), same
+    0-100 scale: a contrast or brightness curve that works on the colour channels rather than on
+    Lab lightness like `tone_curve`, e.g. all_channels=[[25, 20], [75, 82]] for an S-curve. It
+    cannot be combined with red / green / blue in one call, and each way replaces the other: the
+    module holds either one curve for all or one per channel.
+    preserve_colors (only with the one curve for all): how colours are kept while the curve moves
+    brightness - "luminance" (darktable's default; colours keep their strength), "none" (each
+    channel follows the curve on its own: a brightening curve washes colours out, by about a
+    quarter in a test, a darkening one deepens them), "max RGB", "average RGB", "sum RGB",
+    "norm RGB", "basic power". They differ mostly in how far vivid colours follow the curve
+    ("sum RGB" hardly brightened saturated patches in a test, greys always follow fully). Given
+    alone it changes only this, keeping the curve.
     Masks work on it like on any module (module name "rgbcurve"); `set_module("rgb curve", false)`
     switches it off.
     """
     given = {name: points for name, points in (("red", red), ("green", green), ("blue", blue)) if points is not None}
+    if all_channels is not None or preserve_colors is not None:
+        if given:
+            return {"ok": False, "error": "bad_arguments",
+                    "message": "all_channels and preserve_colors are for one curve on all channels; they cannot be "
+                               "combined with red, green or blue in the same call"}
+        linked = None
+        if all_channels is not None:
+            try:
+                linked = curves.clean_points(all_channels)
+            except ValueError as exc:
+                return {"ok": False, "error": "bad_points", "message": f"all_channels: {exc}"}
+        if not isinstance(interpolation, str) or interpolation not in curves.INTERPOLATIONS:
+            return {"ok": False, "error": "bad_interpolation",
+                    "message": f"interpolation must be one of {sorted(curves.INTERPOLATIONS)}"}
+        if preserve_colors is not None and preserve_colors not in curves.PRESERVE:
+            return {"ok": False, "error": "bad_preserve_colors",
+                    "message": f"preserve_colors must be one of {curves.PRESERVE}"}
+        enabled = _guard(lambda: bridge.call("set_module_op", curves.RGB_OPERATION, True))
+        if not enabled.get("ok"):
+            return enabled
+        reply = _sidecar_edit(lambda sidecar, _geometry: curves.write_rgb_linked(
+            sidecar, linked, interpolation, preserve_colors))
+        if reply.get("ok") and linked and any(y1 < y0 for (_x0, y0), (_x1, y1) in zip(linked, linked[1:])):
+            reply["result"]["warning"] = "the curve goes down between two points, which inverts those tones"
+        return reply
     if not given:
         return _sidecar_edit(lambda sidecar, _geometry: curves.read_rgb_curve(sidecar), write=False)
     cleaned: dict[str, list[tuple[float, float]]] = {}
