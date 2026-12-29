@@ -23,6 +23,7 @@ from . import curves
 from . import framing
 from . import history
 from . import lens as lens_data
+from . import demosaic as demosaic_module
 from . import levels
 from . import luts
 from . import masks
@@ -2369,6 +2370,42 @@ def channel_mixer(red: list[float] | None = None, green: list[float] | None = No
     if not enabled.get("ok"):
         return enabled
     return _sidecar_edit(lambda sidecar, _geometry: mixer.write(sidecar, rows))
+
+
+@mcp.tool()
+def demosaic(method: str | None = None, lmmse_refine: str | None = None,
+             dual_threshold: float | None = None) -> dict[str, Any]:
+    """Choose how a raw photo's sensor data is turned into full-colour pixels: the method of
+    darktable's demosaic module. Raw photos only. The default is right for most photos; change it
+    for fine-detail problems seen at 100% (maze patterns, zipper edges, colour moire) or for very
+    noisy high-ISO frames.
+
+    method, for the usual Bayer sensors:
+    - "RCD" (default): good detail, few artefacts.          - "AMaZE": most fine detail at low ISO, slower.
+    - "LMMSE": best for noisy high-ISO photos.               - "VNG4": smooth areas without maze patterns,
+    - "PPG": fast, older.                                      softer detail.
+    - "RCD (dual)", "AMaZE (dual)": that method in detailed areas, VNG4 in smooth ones.
+    - "passthrough (monochrome)": no colour reconstruction, for cameras with the colour filter removed.
+    For Fujifilm X-Trans sensors: "Markesteijn 1-pass" (default), "Markesteijn 3-pass" (best, slower),
+    "VNG", "frequency domain chroma" (noisy photos), "Markesteijn 3-pass (dual)",
+    "passthrough (monochrome)". A method of the other sensor type is refused; the reply's `methods`
+    lists the ones this photo can take.
+    lmmse_refine (LMMSE only): "basic", "median" (default), "3x median", "refine & medians",
+    "2x refine + medians" - more steps clean more noise and cost detail.
+    dual_threshold (dual methods only), 0-1, default 0.2: higher sends more of the picture to the
+    smooth method.
+    Without arguments the current method is returned and nothing changes. The difference shows only
+    at pixel level: judge it with `get_preview(region=...)` on a detailed area, not on the whole
+    picture. The module's other settings (colour smoothing, match greens, capture sharpening) are in
+    `set_module_params("demosaic", ...)`.
+    """
+    if method is None and lmmse_refine is None and dual_threshold is None:
+        return _sidecar_edit(lambda sidecar, _geometry: demosaic_module.read(sidecar), write=False)
+    enabled = _guard(lambda: bridge.call("set_module_op", demosaic_module.OPERATION, True))
+    if not enabled.get("ok"):
+        return enabled
+    return _sidecar_edit(lambda sidecar, _geometry: demosaic_module.write(sidecar, method, lmmse_refine,
+                                                                          dual_threshold))
 
 
 @mcp.tool()

@@ -364,6 +364,9 @@ change. The next hue on each side moves a good part of the way too (green -50 al
 third), hues further away barely at all, greys not at all: look at `get_preview`. For a colour limited
 by place, use a hue-based parametric mask instead.
 
+Demosaic: `demosaic(method)` chooses how a raw's sensor data becomes pixels ("RCD" default, "AMaZE"
+for most fine detail, "LMMSE" for noisy high-ISO photos, "VNG4" against maze patterns). It only
+shows at 100%; leave it alone unless fine detail has artefacts.
 Levels: `rgb_levels(black, grey, white, channel)` sets black, grey and white points, for all channels
 or one (a flat, hazy photo: raise black a little, lower white; a cast: one channel).
 Colour by zone: `color_zones(select_by, saturation, lightness, hue_shift, width)` does the same kind
