@@ -44,6 +44,7 @@ def test_catalog_shape():
                 else:
                     assert switch["kind"] == "dropdown" and set(values) < set(switch["options"]), where
             assert "also" not in control or control.get("when"), where
+            assert "needs" not in control or (isinstance(control["needs"], str) and not control.get("when")), where
 
 
 def test_catalog_agrees_with_the_older_tables():
@@ -229,3 +230,13 @@ def test_set_module_reaches_every_catalog_module(bridge):
                             ("set_module", "denoise", True)]
     assert server.set_module("flux capacitor", True)["error"] == "unknown_module"
     assert server.set_module("lens", "yes")["error"] == "bad_enabled"
+
+
+def test_a_setting_hidden_by_something_outside_the_module_says_so(bridge):
+    described = {c["name"]: c for c in server.describe_module("demosaic")["result"]["controls"]}
+    assert "dual or passthrough" in described["color_smoothing"]["only_when"]
+    assert "PPG" in described["edge_threshold"]["only_when"]
+    bridge.replies = {"iop/demosaic/color smoothing": {"error": "darktable did not accept this control on this photo"}}
+    reply = server.set_module_params("demosaic", {"color_smoothing": "twice"})
+    assert reply["ok"] is False and "dual or passthrough" in reply["message"] and "`demosaic`" in reply["message"]
+    assert [call[1] for call in bridge.calls].count("iop/demosaic/color smoothing") == 1

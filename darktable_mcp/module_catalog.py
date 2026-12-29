@@ -330,8 +330,9 @@ MODULES: dict[str, dict[str, Any]] = {
         'masks': False,
         'raw_only': True,
         'controls': {
-            'color_smoothing': {'path': 'iop/demosaic/color smoothing', 'kind': 'dropdown', 'options': ['disabled', 'once', 'twice', 'three times', 'four times', 'five times']},
-            'match_greens': {'path': 'iop/demosaic/match greens', 'kind': 'dropdown', 'options': ['disabled', 'local average', 'full average', 'full and local average']},
+            'color_smoothing': {'path': 'iop/demosaic/color smoothing', 'kind': 'dropdown', 'options': ['disabled', 'once', 'twice', 'three times', 'four times', 'five times'], 'needs': 'a demosaic method that is not a dual or passthrough one (the `demosaic` tool sets the method)'},
+            'match_greens': {'path': 'iop/demosaic/match greens', 'kind': 'dropdown', 'options': ['disabled', 'local average', 'full average', 'full and local average'], 'needs': 'a Bayer sensor and a demosaic method that is not passthrough (the `demosaic` tool sets the method)'},
+            'edge_threshold': {'path': 'iop/demosaic/edge threshold', 'kind': 'slider', 'min': 0, 'max': 1, 'default': 0, 'needs': 'the PPG demosaic method (the `demosaic` tool sets the method)'},
             'capture_sharpen': {'path': 'iop/demosaic/capture sharpen', 'kind': 'toggle', 'default': False},
             'iterations': {'path': 'iop/demosaic/iterations', 'kind': 'slider', 'min': 1, 'max': 25, 'default': 8, 'when': {'capture_sharpen': [True]}},
             'radius': {'path': 'iop/demosaic/radius', 'kind': 'slider', 'min': 0, 'max': 1.5, 'default': 0, 'when': {'capture_sharpen': [True]}},

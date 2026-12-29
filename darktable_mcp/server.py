@@ -1935,6 +1935,8 @@ def _describe_control(name: str, control: dict[str, Any]) -> dict[str, Any]:
         described["note"] = "darktable offers more options than are listed here"
     if control.get("when"):
         described["only_when"] = _when_text(control)
+    elif control.get("needs"):
+        described["only_when"] = control["needs"]
     return described
 
 
@@ -1976,7 +1978,8 @@ def describe_module(module: str) -> dict[str, Any]:
     - "toggle": true or false.
     The numbers are the ones darktable's own sliders show. `only_when` on a control means darktable
     hides it, and ignores it, unless the named setting of the same module has one of the values given:
-    set that setting in the same `set_module_params` call (the order does not matter).
+    set that setting in the same `set_module_params` call (the order does not matter). Where it
+    names something else (another tool's setting, the sensor type), that has to hold first.
     """
     operation, entry, error = _catalog_module(module)
     if error:
@@ -2067,6 +2070,9 @@ def set_module_params(module: str, params: dict, instance: int = 0) -> dict[str,
                 if control.get("when"):
                     failed[key] = (f"darktable hides this setting in the module's current mode: it needs "
                                    f"{_when_text(control)}. Set that in the same call.")
+                elif control.get("needs"):
+                    failed[key] = (f"darktable hides this setting in the module's current mode: it needs "
+                                   f"{control['needs']}.")
                 continue
             if control["kind"] == "slider":
                 got = reply.get("applied")
@@ -2396,8 +2402,9 @@ def demosaic(method: str | None = None, lmmse_refine: str | None = None,
     smooth method.
     Without arguments the current method is returned and nothing changes. The difference shows only
     at pixel level: judge it with `get_preview(region=...)` on a detailed area, not on the whole
-    picture. The module's other settings (colour smoothing, match greens, capture sharpening) are in
-    `set_module_params("demosaic", ...)`.
+    picture. The module's other settings (colour smoothing, match greens, PPG's edge threshold,
+    capture sharpening) are in `set_module_params("demosaic", ...)`; darktable hides some of them
+    with some methods, and `describe_module("demosaic")` says which.
     """
     if method is None and lmmse_refine is None and dual_threshold is None:
         return _sidecar_edit(lambda sidecar, _geometry: demosaic_module.read(sidecar), write=False)
